@@ -58,6 +58,13 @@ jobs:
           test -f gradle/wrapper/gradle-wrapper.jar
           test -f gradle/wrapper/gradle-wrapper.properties
 
+      - name: Prepare optional shared library annotation metadata
+        run: |
+          # The sharedutils AAR task requires this optional typedef recipe even when
+          # annotation extraction is skipped due to unavailable lint-tool artifacts.
+          mkdir -p SharedModules/sharedutils/build/intermediates/annotations_typedef_file/release/extractReleaseAnnotations
+          : > SharedModules/sharedutils/build/intermediates/annotations_typedef_file/release/extractReleaseAnnotations/typedefs.txt
+
       - name: Build release APKs
         run: ./gradlew --no-daemon --stacktrace -x :sharedutils:extractReleaseAnnotations :mobile:assembleStmobileRelease
 
