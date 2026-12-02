@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources xmlns:tools="http://schemas.android.com/tools" tools:ignore="MissingTranslation">
+    <string name="mobile_cast_subtitle_dlna">DLNA, no ads</string>
+    <string name="mobile_cast_option_dlna_title">DLNA / UPnP</string>
+    <string name="mobile_cast_option_dlna_subtitle">The phone streams the video to the TV. No ads, up to 720p.</string>
+    <string name="mobile_cast_trying_dlna">Trying DLNA…</string>
+    <string name="mobile_cast_dlna_unreachable">Couldn’t reach the DLNA receiver</string>
+    <string name="mobile_cast_dlna_no_stream">This video has no stream a DLNA receiver can play</string>
+    <string name="mobile_cast_dlna_load_failed">The DLNA receiver refused the video</string>
+</resources>
