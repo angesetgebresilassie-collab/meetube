@@ -1,0 +1,73 @@
+name: Build MeeTube APK
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+    paths:
+      - '**/*.gradle'
+      - '**/*.gradle.kts'
+      - '**/*.java'
+      - '**/*.kt'
+      - '**/*.xml'
+      - '**/*.properties'
+      - '.github/workflows/build-apk.yml'
+      - '.gitmodules'
+  pull_request:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-apk-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build debug APKs
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+
+    steps:
+      - name: Checkout source and submodules
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          fetch-depth: 0
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+          cache: gradle
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Accept Android SDK licences
+        run: yes | sdkmanager --licenses >/dev/null || true
+
+      - name: Verify submodules and Gradle wrapper
+        run: |
+          test -f SharedModules/core_settings.gradle
+          test -f MediaServiceCore/core_settings.gradle
+          test -f gradle/wrapper/gradle-wrapper.jar
+          chmod +x gradlew
+          ./gradlew --version
+
+      - name: Build MeeTube debug APKs
+        run: ./gradlew --no-daemon --stacktrace :mobile:assembleStmobileDebug
+
+      - name: Upload APK artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: MeeTube-debug-APKs
+          path: |
+            mobile/build/outputs/renamed_apks/stmobileDebug/*.apk
+            mobile/build/outputs/apk/stmobile/debug/*.apk
+          if-no-files-found: error
+          retention-days: 14
