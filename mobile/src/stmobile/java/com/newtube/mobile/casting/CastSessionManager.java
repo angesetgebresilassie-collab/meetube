@@ -13,6 +13,7 @@ import androidx.core.content.ContextCompat;
 import com.liskovsoft.mediaserviceinterfaces.CastSenderService;
 import com.liskovsoft.mediaserviceinterfaces.RemoteControlService;
 import com.liskovsoft.mediaserviceinterfaces.data.CastEvent;
+import com.liskovsoft.mediaserviceinterfaces.data.MediaFormat;
 import com.liskovsoft.mediaserviceinterfaces.data.MediaItemFormatInfo;
 import com.liskovsoft.sharedutils.helpers.MessageHelpers;
 import com.liskovsoft.sharedutils.mylogger.Log;
@@ -43,12 +44,13 @@ import io.reactivex.rxjava3.schedulers.Schedulers;
  * <p>Public API + {@link Listener} contract are route-agnostic: the player overlay and
  * {@link CastSessionService} talk only to this class. Internally a session is exactly one
  * {@link Connection} - {@link LoungeConnection} (Route B: Lounge sender in the MediaServiceCore
- * fork) or {@link CastV2Connection} (Route A: Cast v2 Default Media Receiver fed by the on-phone
- * {@link CastProxyServer}). The manager tracks shared session state (target, videoId,
- * position/duration/play-state), fans it out to {@link Listener}s on the main thread and routes
- * transport commands to the connection. It also starts/stops {@link CastSessionService}, the
- * foreground service that keeps the session alive (wifi lock + notification) while the app is
- * backgrounded.</p>
+ * fork), {@link CastV2Connection} (Route A: Cast v2 Default Media Receiver fed by the on-phone
+ * {@link CastProxyServer}) or {@link DlnaConnection} (Route C: a DLNA / UPnP renderer fed a
+ * progressive MP4 by the on-phone {@link DlnaMediaServer}). The manager tracks shared session
+ * state (target, videoId, position/duration/play-state), fans it out to {@link Listener}s on the
+ * main thread and routes transport commands to the connection. It also starts/stops
+ * {@link CastSessionService}, the foreground service that keeps the session alive (wifi lock +
+ * notification) while the app is backgrounded.</p>
  *
  * <p><b>One-session invariant + dead-connection guarding</b> (the CLAUDE.md eviction-timeline
  * rule): {@code connect()} tears the previous session down IMMEDIATELY (the async
@@ -60,7 +62,7 @@ import io.reactivex.rxjava3.schedulers.Schedulers;
  *
  * <p>The Lounge sender implementation lives in the MediaServiceCore fork and may not have landed
  * yet: {@code getCastSenderService()} defaults to null. Lounge paths null-check it and degrade
- * gracefully ({@link #isSenderAvailable()} gates the UI affordances); Route A never needs it.</p>
+ * gracefully ({@link #isSenderAvailable()} gates the UI affordances); Routes A and C never need it.</p>
  */
 public class CastSessionManager {
 
@@ -180,6 +182,11 @@ public class CastSessionManager {
         return target != null && startRoutePlan(Collections.singletonList(target));
     }
 
+    /** Direct cast and DLNA need no Lounge sender: the phone drives the receiver itself. */
+    private static boolean isSelfContained(CastTarget target) {
+        return target.getRoute() == CastTarget.Route.CAST_V2 || target.getRoute() == CastTarget.Route.DLNA;
+    }
+
     private boolean connectResolved(CastTarget target, CastRoutePlan plan) {
         // Tear down the old route with fallback disabled, then install the remaining route plan.
         mFallbackArmed = false;
@@ -190,8 +197,7 @@ public class CastSessionManager {
             notifyConnectingState(); // the token clear above may have ended a pending fallback
             return false;
         }
-        boolean castV2 = target.getRoute() == CastTarget.Route.CAST_V2;
-        if (!castV2 && getSender() == null) {
+        if (!isSelfContained(target) && getSender() == null) {
             notifyConnectingState();
             return false;
         }
@@ -210,8 +216,13 @@ public class CastSessionManager {
     }
 
     Connection createConnection(CastTarget target) {
-        return target.getRoute() == CastTarget.Route.CAST_V2
-                ? new CastV2Connection(target) : new LoungeConnection(target);
+        if (target.getRoute() == CastTarget.Route.CAST_V2) {
+            return new CastV2Connection(target);
+        }
+        if (target.getRoute() == CastTarget.Route.DLNA) {
+            return new DlnaConnection(target);
+        }
+        return new LoungeConnection(target);
     }
 
     /**
@@ -233,7 +244,7 @@ public class CastSessionManager {
     private boolean startRoutePlan(List<CastTarget> routes) {
         List<CastTarget> usable = new ArrayList<>();
         for (CastTarget route : routes) {
-            if (route.getRoute() == CastTarget.Route.CAST_V2 || isSenderAvailable()) usable.add(route);
+            if (isSelfContained(route) || isSenderAvailable()) usable.add(route);
         }
         if (usable.isEmpty()) return false;
         cancelRouteResolution();
@@ -248,6 +259,7 @@ public class CastSessionManager {
      *   <li>Cast v2 just closes the session ({@link CastV2Session#close()} sends the receiver
      *       STOP, so the TV app closes - double playback is impossible by construction) and stops
      *       the proxy. No stop-then-wait dance; it stays snappy.</li>
+     *   <li>DLNA is the same: {@code DlnaSession.close()} sends AVTransport Stop, then the relay stops.</li>
      * </ul>
      */
     public void disconnect() {
@@ -639,6 +651,8 @@ public class CastSessionManager {
                     ? R.string.mobile_cast_trying_smarttube
                     : target.getRoute() == CastTarget.Route.CAST_V2
                     ? R.string.mobile_cast_trying_direct
+                    : target.getRoute() == CastTarget.Route.DLNA
+                    ? R.string.mobile_cast_trying_dlna
                     : target.getReceiverApp() == CastTarget.ReceiverApp.UNKNOWN
                     ? R.string.mobile_cast_trying_saved : R.string.mobile_cast_fallback_switching);
         }
@@ -1306,6 +1320,347 @@ public class CastSessionManager {
 
         @Nullable
         private CastV2Session currentSession() {
+            synchronized (mSessionLock) {
+                return mSession;
+            }
+        }
+    }
+
+    // ---------------------------------------------------------------------------------
+    // Route C: DLNA / UPnP renderer (progressive MP4 relayed by the phone)
+    // ---------------------------------------------------------------------------------
+
+    /** What the io-thread prepare step hands the main thread: the upstream stream and its metadata. */
+    private static final class PreparedDlnaLoad {
+        final String mUrl;
+        final String mMimeType;
+        @Nullable
+        final String mTitle;
+
+        PreparedDlnaLoad(String url, String mimeType, @Nullable String title) {
+            mUrl = url;
+            mMimeType = mimeType;
+            mTitle = title;
+        }
+    }
+
+    /** Height of a progressive format, falling back to the classic itag table when the answer omits it. */
+    static int progressiveHeight(int reportedHeight, @Nullable String itag) {
+        if (reportedHeight > 0) {
+            return reportedHeight;
+        }
+        if (itag == null) {
+            return 0;
+        }
+        switch (itag) {
+            case "37": return 1080;
+            case "22": return 720;
+            case "59":
+            case "78": return 480;
+            case "18": return 360;
+            case "36": return 240;
+            case "17": return 144;
+            default: return 0;
+        }
+    }
+
+    /**
+     * The best muxed (audio + video) H.264 MP4 among the answer's progressive formats - itag 22
+     * (720p) when offered, else 18 (360p). Adaptive formats are never candidates: a renderer fetching
+     * one URL cannot join separate audio and video. Null when nothing qualifies.
+     */
+    @Nullable
+    static MediaFormat pickProgressiveFormat(@Nullable List<MediaFormat> formats) {
+        if (formats == null) {
+            return null;
+        }
+        MediaFormat best = null;
+        int bestHeight = -1;
+        for (MediaFormat format : formats) {
+            String mime = format.getMimeType();
+            if (TextUtils.isEmpty(format.getUrl()) || mime == null || !mime.startsWith("video/mp4")) {
+                continue;
+            }
+            if (mime.contains("codecs") && !mime.contains("avc1")) {
+                continue; // H.264 only: what DLNA receivers reliably play
+            }
+            int height = progressiveHeight(format.getHeight(), format.getITag());
+            if (height > bestHeight) {
+                best = format;
+                bestHeight = height;
+            }
+        }
+        return best;
+    }
+
+    private class DlnaConnection implements Connection, DlnaSession.Listener {
+        /** Playback state reported before this long after a load is the renderer still starting up. */
+        private static final long LOAD_SETTLE_MS = 10_000;
+
+        private final CastTarget mDlnaTarget;
+        private final DlnaMediaServer mServer = new DlnaMediaServer();
+        /** Guards session create-vs-destroy (start() runs on a worker, destroy() on main). */
+        private final Object mSessionLock = new Object();
+        @Nullable
+        private DlnaSession mSession;
+        private volatile boolean mDestroyed;
+        /** Main-thread confined. Disposing it is the drop-stale half of the load serialization. */
+        @Nullable
+        private Disposable mLoadAction;
+        /** videoId of the most recent load; a slower older chain's result is dropped by comparison. */
+        @Nullable
+        private volatile String mLoadVideoId;
+        /** Main-thread confined: elapsedRealtime of the last loadVideo(). */
+        private long mLoadStartedMs;
+
+        DlnaConnection(CastTarget target) {
+            mDlnaTarget = target;
+        }
+
+        @Override
+        public void start() {
+            // Off-main: the relay binds a server socket.
+            Thread starter = new Thread(() -> {
+                String failure = null;
+                try {
+                    mServer.start();
+                } catch (IOException e) {
+                    Log.e(TAG, "DLNA relay failed to start: " + e);
+                    failure = mContext.getString(R.string.mobile_cast_dlna_unreachable);
+                }
+                if (failure == null && mServer.getMediaUrl() == null) {
+                    // Bound but no LAN IPv4: the renderer could never reach us.
+                    failure = mContext.getString(R.string.mobile_cast_direct_no_wifi);
+                }
+                if (failure != null) {
+                    mServer.stop();
+                    String reason = failure;
+                    mMainHandler.post(() -> {
+                        if (isCurrent(this)) {
+                            endSession(reason);
+                        }
+                    });
+                    return;
+                }
+                synchronized (mSessionLock) {
+                    if (mDestroyed) {
+                        mServer.stop(); // connect() raced us with a teardown - leave nothing running
+                        return;
+                    }
+                    mSession = new DlnaSession(mDlnaTarget.getDlnaControlUrl(),
+                            mDlnaTarget.getDlnaRenderingUrl(), this);
+                    mSession.start();
+                }
+            }, "DlnaConnect");
+            starter.setDaemon(true);
+            starter.start();
+        }
+
+        /** Like Cast v2: destroy() sends AVTransport Stop, so double playback cannot happen. */
+        @Override
+        public void disconnect() {
+            endSession(null);
+        }
+
+        @Override
+        public void destroy() {
+            mDestroyed = true;
+            if (mLoadAction != null && !mLoadAction.isDisposed()) {
+                mLoadAction.dispose();
+            }
+            mLoadAction = null;
+            DlnaSession session;
+            synchronized (mSessionLock) {
+                session = mSession;
+                mSession = null;
+            }
+            // The Stop is a network call: off-main. Both calls are idempotent and safe on a dead peer.
+            Thread closer = new Thread(() -> {
+                if (session != null) {
+                    session.close();
+                }
+                mServer.stop();
+            }, "DlnaTeardown");
+            closer.setDaemon(true);
+            closer.start();
+        }
+
+        // ---- DlnaSession.Listener (session thread - hop to main, then guard) ----
+
+        @Override
+        public void onConnected() {
+            mMainHandler.post(() -> {
+                if (isCurrent(this)) {
+                    // Same flow as Lounge TYPE_CONNECTED; the activity's onCastSessionStarted
+                    // then calls loadVideo(videoId, positionMs).
+                    handleConnected();
+                }
+            });
+        }
+
+        @Override
+        public void onStatus(String playerState, long positionMs, long durationMs) {
+            mMainHandler.post(() -> {
+                if (!isCurrent(this)) {
+                    return;
+                }
+                if ("IDLE".equals(playerState)
+                        && SystemClock.elapsedRealtime() - mLoadStartedMs < LOAD_SETTLE_MS) {
+                    return; // the renderer has not picked the new media up yet
+                }
+                if ("PLAYING".equals(playerState)) {
+                    mFallbackArmed = false; // playback proven: a later failure is a real error
+                }
+                mState = mapCastV2PlayerState(playerState);
+                if (durationMs > 0) {
+                    mDurationMs = durationMs;
+                }
+                if (positionMs >= 0) {
+                    mPositionMs = positionMs;
+                    mPositionTimestamp = SystemClock.elapsedRealtime();
+                }
+                notifyState();
+            });
+        }
+
+        @Override
+        public void onVolume(int percent) {
+            mMainHandler.post(() -> {
+                if (isCurrent(this)) {
+                    mVolumePercent = clampVolumePercent(percent);
+                }
+            });
+        }
+
+        @Override
+        public void onLoadFailed(String detail) {
+            mMainHandler.post(() -> {
+                if (isCurrent(this)) {
+                    failLoad(mContext.getString(R.string.mobile_cast_dlna_load_failed));
+                }
+            });
+        }
+
+        @Override
+        public void onClosed(@Nullable String reason) {
+            mMainHandler.post(() -> {
+                if (isCurrent(this)) {
+                    endSession("unreachable".equals(reason)
+                            ? mContext.getString(R.string.mobile_cast_dlna_unreachable) : reason);
+                }
+            });
+        }
+
+        // ---- Load pipeline ----
+
+        @Override
+        public void loadVideo(String videoId, long positionMs) {
+            if (mLoadAction != null && !mLoadAction.isDisposed()) {
+                mLoadAction.dispose();
+            }
+            mLoadVideoId = videoId;
+            mLoadStartedMs = SystemClock.elapsedRealtime();
+            mLoadAction = YouTubeServiceManager.instance().getMediaItemService()
+                    .getFormatInfoObserve(videoId)
+                    .subscribeOn(Schedulers.io())
+                    .map(this::prepareLoad)
+                    .observeOn(AndroidSchedulers.mainThread())
+                    .subscribe(prepared -> {
+                        if (!isCurrent(this) || !videoId.equals(mLoadVideoId)) {
+                            return; // session died or a newer load took the slot
+                        }
+                        DlnaSession session;
+                        synchronized (mSessionLock) {
+                            session = mSession;
+                        }
+                        // Swap the relay's source on MAIN after the staleness check (single-slot rule).
+                        mServer.setSource(prepared.mUrl, prepared.mMimeType);
+                        String mediaUrl = mServer.getMediaUrl();
+                        if (session == null || mediaUrl == null) {
+                            failLoad(mContext.getString(R.string.mobile_cast_direct_no_wifi));
+                            return;
+                        }
+                        session.load(mediaUrl, prepared.mMimeType, prepared.mTitle, Math.max(positionMs, 0));
+                    }, error -> {
+                        if (!isCurrent(this) || !videoId.equals(mLoadVideoId)) {
+                            return;
+                        }
+                        Log.e(TAG, "DLNA load failed: " + error);
+                        failLoad(error instanceof DirectCastRefusedException
+                                ? error.getMessage()
+                                : mContext.getString(R.string.mobile_cast_dlna_load_failed));
+                    });
+        }
+
+        /** io thread: policy checks + pick the progressive stream. Throws to refuse. */
+        private PreparedDlnaLoad prepareLoad(MediaItemFormatInfo formatInfo) {
+            if (formatInfo.isLive()) {
+                throw new DirectCastRefusedException(
+                        mContext.getString(R.string.mobile_cast_direct_live_unsupported));
+            }
+            MediaFormat format = pickProgressiveFormat(formatInfo.getUrlFormats());
+            if (format == null) {
+                throw new DirectCastRefusedException(mContext.getString(R.string.mobile_cast_dlna_no_stream));
+            }
+            String mime = format.getMimeType();
+            int semicolon = mime.indexOf(';');
+            String mimeType = (semicolon > 0 ? mime.substring(0, semicolon) : mime).trim();
+            return new PreparedDlnaLoad(format.getUrl(), mimeType, formatInfo.getTitle());
+        }
+
+        /** Same contract as the Cast v2 route: idle state first, then fallback or toast. */
+        private void failLoad(String reason) {
+            mState = RemoteControlService.STATE_IDLE;
+            notifyState();
+            if (!maybeStartFallbackForLoad(reason)) {
+                MessageHelpers.showMessage(mContext, reason);
+            }
+        }
+
+        // ---- Transport (optimistic local updates already applied by the manager wrappers) ----
+
+        @Override
+        public void play() {
+            DlnaSession session = currentSession();
+            if (session != null) {
+                session.play();
+            }
+        }
+
+        @Override
+        public void pause() {
+            DlnaSession session = currentSession();
+            if (session != null) {
+                session.pause();
+            }
+        }
+
+        @Override
+        public void seekTo(long positionMs) {
+            DlnaSession session = currentSession();
+            if (session != null) {
+                session.seekTo(positionMs);
+            }
+        }
+
+        @Override
+        public void stopVideo() {
+            DlnaSession session = currentSession();
+            if (session != null) {
+                session.stop();
+            }
+        }
+
+        @Override
+        public void setVolume(int volumePercent) {
+            DlnaSession session = currentSession();
+            if (session != null) {
+                session.setVolume(volumePercent);
+            }
+        }
+
+        @Nullable
+        private DlnaSession currentSession() {
             synchronized (mSessionLock) {
                 return mSession;
             }
