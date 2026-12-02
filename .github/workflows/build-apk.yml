@@ -1,4 +1,4 @@
-name: Build MeeTube APK
+name: Build MeeTube Release APK
 
 on:
   workflow_dispatch:
@@ -13,12 +13,12 @@ permissions:
   contents: read
 
 concurrency:
-  group: meetube-apk-${{ github.ref }}
+  group: meetube-release-apk-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
   build:
-    name: Build MeeTube debug APKs
+    name: Build optimized release APKs
     runs-on: ubuntu-latest
     timeout-minutes: 120
 
@@ -36,23 +36,44 @@ jobs:
           distribution: 'temurin'
           cache: 'gradle'
 
-      - name: Prepare Gradle wrapper
-        run: chmod +x ./gradlew
+      - name: Create CI signing key
+        run: |
+          keytool -genkeypair -v \
+            -keystore "$RUNNER_TEMP/meetube-ci.jks" \
+            -storepass android -keypass android \
+            -alias meetube-ci -keyalg RSA -keysize 2048 -validity 10000 \
+            -dname "CN=MeeTube CI, OU=Build, O=MeeTube, L=CI, S=CI, C=US"
+          {
+            echo "storeFile=$RUNNER_TEMP/meetube-ci.jks"
+            echo "storePassword=android"
+            echo "keyAlias=meetube-ci"
+            echo "keyPassword=android"
+          } > keystore.properties
 
       - name: Verify source dependencies
         run: |
+          chmod +x ./gradlew
           test -f SharedModules/core_settings.gradle
           test -f MediaServiceCore/core_settings.gradle
           test -f gradle/wrapper/gradle-wrapper.jar
           test -f gradle/wrapper/gradle-wrapper.properties
 
-      - name: Build debug APKs
-        run: ./gradlew --no-daemon --stacktrace :mobile:assembleStmobileDebug
+      - name: Build release APKs
+        run: ./gradlew --no-daemon --stacktrace :mobile:assembleStmobileRelease
 
-      - name: Upload APK artifacts
+      - name: Collect device-specific APKs
+        run: |
+          mkdir -p dist
+          cp mobile/build/outputs/renamed_apks/stmobileRelease/MeeTube_*_arm64-v8a.apk dist/
+          cp mobile/build/outputs/renamed_apks/stmobileRelease/MeeTube_*_armeabi-v7a.apk dist/
+          echo "Release APKs:"
+          ls -lh dist
+          test -n "$(find dist -maxdepth 1 -name '*.apk' -print -quit)"
+
+      - name: Upload release APKs
         uses: actions/upload-artifact@v4
         with:
-          name: MeeTube-debug-APKs
-          path: mobile/build/outputs/**/*.apk
+          name: MeeTube-release-APKs
+          path: dist/*.apk
           if-no-files-found: error
           retention-days: 14
