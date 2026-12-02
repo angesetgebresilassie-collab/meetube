@@ -53,6 +53,7 @@ public class CastPickerSheet {
     private final CastSessionManager mSessionManager;
     private DialDiscovery mDiscovery;
     private CastV2Discovery mCastDiscovery;
+    private DlnaDiscovery mDlnaDiscovery;
     private final CastDeviceRegistry mDevices = new CastDeviceRegistry();
     private final Handler mHandler = new Handler(Looper.getMainLooper());
 
@@ -119,6 +120,7 @@ public class CastPickerSheet {
         mHandler.removeCallbacksAndMessages(null);
         if (mDiscovery != null) mDiscovery.stop();
         if (mCastDiscovery != null) mCastDiscovery.stop();
+        if (mDlnaDiscovery != null) mDlnaDiscovery.stop();
         if (mPairAction != null) mPairAction.dispose();
         mPairAction = null;
     }
@@ -126,6 +128,7 @@ public class CastPickerSheet {
     void startDiscovery() {
         mDiscovery = new DialDiscovery(mActivity);
         mCastDiscovery = new CastV2Discovery(mActivity);
+        mDlnaDiscovery = new DlnaDiscovery(mActivity);
         mDiscovery.start(new DialDiscovery.Listener() {
             @Override public void onTargetFound(CastTarget target) { onTarget(target); }
             @Override public void onDiscoveryFinished() {
@@ -133,6 +136,8 @@ public class CastPickerSheet {
             }
         });
         mCastDiscovery.start((name, host, port) -> onTarget(CastTarget.fromCastDevice(name, host, port)));
+        // DLNA / UPnP renderers (e.g. plain DLNA receivers that are neither DIAL nor Cast).
+        mDlnaDiscovery.start(this::onTarget);
     }
 
     void onTarget(CastTarget target) {
