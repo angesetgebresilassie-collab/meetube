@@ -59,7 +59,7 @@ jobs:
           test -f gradle/wrapper/gradle-wrapper.properties
 
       - name: Build release APKs
-        run: ./gradlew --no-daemon --stacktrace :mobile:assembleStmobileRelease
+        run: ./gradlew --no-daemon --stacktrace -x :sharedutils:extractReleaseAnnotations :mobile:assembleStmobileRelease
 
       - name: Collect device-specific APKs
         run: |
