@@ -1,0 +1,357 @@
+package com.newtube.mobile.casting;
+
+import android.text.TextUtils;
+
+import androidx.annotation.Nullable;
+
+import com.liskovsoft.sharedutils.mylogger.Log;
+import com.liskovsoft.sharedutils.okhttp.OkHttpManager;
+
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.util.Locale;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.TimeUnit;
+
+import okhttp3.MediaType;
+import okhttp3.OkHttpClient;
+import okhttp3.Request;
+import okhttp3.RequestBody;
+import okhttp3.Response;
+
+/**
+ * UPnP AV control of one DLNA renderer: AVTransport (SetAVTransportURI, Play, Pause, Seek, Stop,
+ * GetTransportInfo, GetPositionInfo) and RenderingControl (SetVolume, GetVolume) over SOAP.
+ *
+ * <p>Every command and the 2 s status poll run on ONE single-thread executor, so SOAP calls never
+ * interleave (renderers are famously fragile about that). Listener callbacks arrive on that
+ * thread; {@code CastSessionManager} hops to main and re-checks that the session is still current.
+ * Player states are reported in Cast v2's vocabulary (PLAYING / BUFFERING / PAUSED / IDLE) so the
+ * manager can reuse {@code mapCastV2PlayerState}.</p>
+ */
+final class DlnaSession {
+
+    interface Listener {
+        /** The renderer answered a first request; the session is usable. */
+        void onConnected();
+
+        /** Periodic status. Position/duration are ms, or -1 when the renderer does not report them. */
+        void onStatus(String playerState, long positionMs, long durationMs);
+
+        void onVolume(int percent);
+
+        /** The renderer rejected the media (SOAP fault) - the session itself is fine. */
+        void onLoadFailed(String detail);
+
+        /** The renderer is gone (unreachable or stopped answering). Fired at most once. */
+        void onClosed(@Nullable String reason);
+    }
+
+    private static final String TAG = DlnaSession.class.getSimpleName();
+    private static final String AV_TRANSPORT = "urn:schemas-upnp-org:service:AVTransport:1";
+    private static final String RENDERING_CONTROL = "urn:schemas-upnp-org:service:RenderingControl:1";
+    private static final long POLL_INTERVAL_MS = 2_000;
+    private static final int MAX_POLL_FAILURES = 3;
+
+    private final String mAvUrl;
+    @Nullable private final String mRcUrl;
+    private final Listener mListener;
+    private final OkHttpClient mHttp;
+    private final ScheduledExecutorService mExec = Executors.newSingleThreadScheduledExecutor(runnable -> {
+        Thread thread = new Thread(runnable, "DlnaSession");
+        thread.setDaemon(true);
+        return thread;
+    });
+
+    private volatile boolean mClosed;
+    private boolean mClosedReported;
+    private int mPollFailures;
+
+    DlnaSession(String avTransportUrl, @Nullable String renderingControlUrl, Listener listener) {
+        mAvUrl = avTransportUrl;
+        mRcUrl = renderingControlUrl;
+        mListener = listener;
+        mHttp = OkHttpManager.instance().getClient().newBuilder()
+                .connectTimeout(4, TimeUnit.SECONDS)
+                .readTimeout(8, TimeUnit.SECONDS)
+                .writeTimeout(8, TimeUnit.SECONDS)
+                .build();
+    }
+
+    // ---------------------------------------------------------------------------------
+    // Lifecycle
+    // ---------------------------------------------------------------------------------
+
+    void start() {
+        submit(() -> {
+            try {
+                transportState();
+            } catch (IOException e) {
+                Log.e(TAG, "DLNA renderer unreachable: " + e);
+                reportClosed("unreachable");
+                return;
+            }
+            mListener.onConnected();
+            fetchVolume();
+            mExec.scheduleWithFixedDelay(this::poll, POLL_INTERVAL_MS, POLL_INTERVAL_MS, TimeUnit.MILLISECONDS);
+        });
+    }
+
+    /** Stops the TV, then releases the worker. Blocking (bounded by the SOAP timeouts): call off-main. */
+    void close() {
+        if (mClosed) {
+            return;
+        }
+        mClosed = true;
+        mExec.shutdownNow();
+        try {
+            soapAv("Stop", "");
+        } catch (IOException e) {
+            // the TV may already be gone
+        }
+    }
+
+    // ---------------------------------------------------------------------------------
+    // Commands
+    // ---------------------------------------------------------------------------------
+
+    /** Stop, set the media, play, and (for a resume) seek once the renderer is actually playing. */
+    void load(String url, String mimeType, @Nullable String title, long positionMs) {
+        submit(() -> {
+            try {
+                try {
+                    soapAv("Stop", "");
+                } catch (IOException e) {
+                    // nothing was loaded yet - normal
+                }
+                soapAv("SetAVTransportURI", "<CurrentURI>" + esc(url) + "</CurrentURI>"
+                        + "<CurrentURIMetaData>" + esc(didl(url, mimeType, title)) + "</CurrentURIMetaData>");
+                soapAv("Play", "<Speed>1</Speed>");
+                if (positionMs > 3_000) {
+                    seekWhenPlaying(positionMs);
+                }
+            } catch (IOException e) {
+                Log.e(TAG, "DLNA load failed: " + e);
+                if (!mClosed) mListener.onLoadFailed(String.valueOf(e.getMessage()));
+            }
+        });
+    }
+
+    void play() {
+        command("Play", "<Speed>1</Speed>");
+    }
+
+    void pause() {
+        command("Pause", "");
+    }
+
+    void stop() {
+        command("Stop", "");
+    }
+
+    void seekTo(long positionMs) {
+        command("Seek", "<Unit>REL_TIME</Unit><Target>" + formatTime(positionMs) + "</Target>");
+    }
+
+    void setVolume(int percent) {
+        if (mRcUrl == null) {
+            return;
+        }
+        int volume = Math.max(0, Math.min(100, percent));
+        submit(() -> {
+            try {
+                soap(mRcUrl, RENDERING_CONTROL, "SetVolume", "<InstanceID>0</InstanceID><Channel>Master</Channel>"
+                        + "<DesiredVolume>" + volume + "</DesiredVolume>");
+            } catch (IOException e) {
+                Log.e(TAG, "DLNA SetVolume failed: " + e);
+            }
+        });
+    }
+
+    private void command(String action, String args) {
+        submit(() -> {
+            try {
+                soapAv(action, args);
+            } catch (IOException e) {
+                Log.e(TAG, "DLNA " + action + " failed: " + e);
+            }
+        });
+    }
+
+    private void submit(Runnable task) {
+        if (mClosed) {
+            return;
+        }
+        try {
+            mExec.execute(task);
+        } catch (RuntimeException e) {
+            // executor already shut down by close()
+        }
+    }
+
+    // ---------------------------------------------------------------------------------
+    // Status
+    // ---------------------------------------------------------------------------------
+
+    private void poll() {
+        if (mClosed) {
+            return;
+        }
+        try {
+            String state = transportState();
+            String info = soapAv("GetPositionInfo", "");
+            mPollFailures = 0;
+            mListener.onStatus(playerState(state),
+                    parseTime(DialDiscovery.extractTag(info, "RelTime")),
+                    parseTime(DialDiscovery.extractTag(info, "TrackDuration")));
+        } catch (IOException e) {
+            if (++mPollFailures >= MAX_POLL_FAILURES) {
+                reportClosed("Receiver stopped responding");
+            }
+        }
+    }
+
+    private void fetchVolume() {
+        if (mRcUrl == null) {
+            return;
+        }
+        try {
+            String xml = soap(mRcUrl, RENDERING_CONTROL, "GetVolume",
+                    "<InstanceID>0</InstanceID><Channel>Master</Channel>");
+            String value = DialDiscovery.extractTag(xml, "CurrentVolume");
+            if (!TextUtils.isEmpty(value)) {
+                mListener.onVolume(Integer.parseInt(value.trim()));
+            }
+        } catch (IOException | NumberFormatException e) {
+            // volume is optional
+        }
+    }
+
+    private String transportState() throws IOException {
+        String xml = soapAv("GetTransportInfo", "");
+        String state = DialDiscovery.extractTag(xml, "CurrentTransportState");
+        return state == null ? "" : state;
+    }
+
+    /** A seek sent before the renderer is playing is ignored by most of them: wait for PLAYING. */
+    private void seekWhenPlaying(long positionMs) throws IOException {
+        for (int attempt = 0; attempt < 14 && !mClosed; attempt++) {
+            try {
+                Thread.sleep(500);
+            } catch (InterruptedException e) {
+                return;
+            }
+            if ("PLAYING".equalsIgnoreCase(transportState())) {
+                soapAv("Seek", "<Unit>REL_TIME</Unit><Target>" + formatTime(positionMs) + "</Target>");
+                return;
+            }
+        }
+    }
+
+    private void reportClosed(@Nullable String reason) {
+        if (mClosedReported || mClosed) {
+            return;
+        }
+        mClosedReported = true;
+        mListener.onClosed(reason);
+    }
+
+    /** UPnP TransportState to the Cast v2 player-state words the manager already understands. */
+    static String playerState(@Nullable String transportState) {
+        if (transportState == null) {
+            return "IDLE";
+        }
+        switch (transportState.toUpperCase(Locale.US)) {
+            case "PLAYING":
+                return "PLAYING";
+            case "TRANSITIONING":
+                return "BUFFERING";
+            case "PAUSED_PLAYBACK":
+            case "PAUSED_RECORDING":
+                return "PAUSED";
+            default:
+                return "IDLE"; // STOPPED, NO_MEDIA_PRESENT, unknown
+        }
+    }
+
+    // ---------------------------------------------------------------------------------
+    // SOAP
+    // ---------------------------------------------------------------------------------
+
+    private String soapAv(String action, String args) throws IOException {
+        return soap(mAvUrl, AV_TRANSPORT, action, "<InstanceID>0</InstanceID>" + args);
+    }
+
+    private String soap(String url, String serviceType, String action, String args) throws IOException {
+        String body = "<?xml version=\"1.0\" encoding=\"utf-8\"?>"
+                + "<s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\" "
+                + "s:encodingStyle=\"http://schemas.xmlsoap.org/soap/encoding/\">"
+                + "<s:Body><u:" + action + " xmlns:u=\"" + serviceType + "\">" + args
+                + "</u:" + action + "></s:Body></s:Envelope>";
+        Request request = new Request.Builder().url(url)
+                .header("SOAPACTION", "\"" + serviceType + "#" + action + "\"")
+                .post(RequestBody.create(body.getBytes(StandardCharsets.UTF_8),
+                        MediaType.get("text/xml; charset=\"utf-8\"")))
+                .build();
+        try (Response response = mHttp.newCall(request).execute()) {
+            String text = response.body() != null ? response.body().string() : "";
+            if (!response.isSuccessful()) {
+                String code = DialDiscovery.extractTag(text, "errorCode");
+                String description = DialDiscovery.extractTag(text, "errorDescription");
+                throw new IOException(action + " HTTP " + response.code()
+                        + (code != null ? " UPnP " + code : "")
+                        + (description != null ? " " + description : ""));
+            }
+            return text;
+        }
+    }
+
+    // ---------------------------------------------------------------------------------
+    // Formatting helpers (pure - package-private for JVM tests)
+    // ---------------------------------------------------------------------------------
+
+    static String esc(@Nullable String value) {
+        if (value == null) {
+            return "";
+        }
+        return value.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+                .replace("\"", "&quot;").replace("'", "&apos;");
+    }
+
+    static String didl(String url, String mimeType, @Nullable String title) {
+        return "<DIDL-Lite xmlns=\"urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/\" "
+                + "xmlns:dc=\"http://purl.org/dc/elements/1.1/\" "
+                + "xmlns:upnp=\"urn:schemas-upnp-org:metadata-1-0/upnp/\">"
+                + "<item id=\"0\" parentID=\"-1\" restricted=\"1\">"
+                + "<dc:title>" + esc(TextUtils.isEmpty(title) ? "MeeTube" : title) + "</dc:title>"
+                + "<upnp:class>object.item.videoItem</upnp:class>"
+                + "<res protocolInfo=\"http-get:*:" + mimeType
+                + ":DLNA.ORG_OP=01;DLNA.ORG_CI=0;DLNA.ORG_FLAGS=01700000000000000000000000000000\">"
+                + esc(url) + "</res></item></DIDL-Lite>";
+    }
+
+    /** {@code H:MM:SS} for the Seek target. */
+    static String formatTime(long ms) {
+        long totalSeconds = Math.max(ms, 0) / 1000;
+        return String.format(Locale.US, "%d:%02d:%02d", totalSeconds / 3600, totalSeconds / 60 % 60, totalSeconds % 60);
+    }
+
+    /** {@code H:MM:SS[.fff]} to ms; -1 for missing, NOT_IMPLEMENTED or malformed. */
+    static long parseTime(@Nullable String value) {
+        if (TextUtils.isEmpty(value)) {
+            return -1;
+        }
+        try {
+            String[] parts = value.trim().split(":");
+            if (parts.length != 3) {
+                return -1;
+            }
+            double seconds = Double.parseDouble(parts[2]);
+            return (Long.parseLong(parts[0]) * 3600L + Long.parseLong(parts[1]) * 60L) * 1000L
+                    + Math.round(seconds * 1000);
+        } catch (NumberFormatException e) {
+            return -1;
+        }
+    }
+}
