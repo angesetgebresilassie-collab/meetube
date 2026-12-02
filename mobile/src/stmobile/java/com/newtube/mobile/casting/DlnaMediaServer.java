@@ -1,0 +1,351 @@
+package com.newtube.mobile.casting;
+
+import androidx.annotation.Nullable;
+
+import com.liskovsoft.sharedutils.mylogger.Log;
+import com.liskovsoft.sharedutils.okhttp.OkHttpManager;
+import com.newtube.mobile.casting.proxy.CastProxyServer;
+import com.newtube.mobile.casting.proxy.SegmentToken;
+
+import java.io.Closeable;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.net.ServerSocket;
+import java.net.Socket;
+import java.nio.charset.StandardCharsets;
+import java.util.Collections;
+import java.util.HashMap;
+import java.util.Locale;
+import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicInteger;
+
+import okhttp3.Request;
+import okhttp3.Response;
+
+/**
+ * Phone-side relay for ONE progressive MP4 (DLNA route). A DLNA renderer cannot fetch googlevideo
+ * itself (IP-bound URLs, player identity, expiry), so it is given a LAN URL on this server instead
+ * and the phone relays the bytes through the app's own network path. No transcoding.
+ *
+ * <p>Single slot, like {@code CastProxyServer}'s manifest: {@link #setSource} swaps the upstream URL
+ * for the next video. The inbound {@code Range} header passes through to upstream UNCHANGED and is
+ * never copied into the query string (the GOOGLEVIDEO_RANGE_QUERY post-mortem in HANDOFF.md).
+ * Responses carry the DLNA streaming headers many TVs insist on.</p>
+ *
+ * <p>Unauthenticated on the LAN by design (a renderer cannot present credentials). It only ever
+ * relays the one URL that {@link #setSource} was given, and that URL must be a YouTube host.</p>
+ */
+final class DlnaMediaServer {
+    private static final String TAG = DlnaMediaServer.class.getSimpleName();
+
+    /** Keep in sync with CastProxyServer.DEFAULT_USER_AGENT: the URLs are tied to the fetching identity. */
+    private static final String USER_AGENT =
+            "Mozilla/5.0 (Linux; Android 12) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/116.0.0.0 Mobile Safari/537.36";
+    private static final String DLNA_HEADERS =
+            "transferMode.dlna.org: Streaming\r\n"
+                    + "contentFeatures.dlna.org: DLNA.ORG_OP=01;DLNA.ORG_CI=0;DLNA.ORG_FLAGS=01700000000000000000000000000000\r\n";
+    private static final int POOL_SIZE = 4;
+    private static final int SOCKET_TIMEOUT_MS = 30_000;
+    private static final int COPY_BUFFER_BYTES = 64 * 1024;
+    private static final int MAX_LINE_BYTES = 8192;
+
+    private final Set<Socket> mOpenSockets = Collections.newSetFromMap(new ConcurrentHashMap<>());
+    private final AtomicInteger mThreadIndex = new AtomicInteger();
+    private final AtomicInteger mSourceVersion = new AtomicInteger();
+
+    private volatile ServerSocket mServerSocket;
+    private volatile ExecutorService mPool;
+    private volatile boolean mStopped;
+    @Nullable private volatile String mSource;
+    private volatile String mMimeType = "video/mp4";
+
+    /** Binds a random free port on all interfaces and starts accepting. */
+    synchronized void start() throws IOException {
+        if (mServerSocket != null) {
+            return;
+        }
+        mStopped = false;
+        mServerSocket = new ServerSocket(0);
+        mPool = Executors.newFixedThreadPool(POOL_SIZE, runnable -> {
+            Thread thread = new Thread(runnable, "DlnaRelay-" + mThreadIndex.incrementAndGet());
+            thread.setDaemon(true);
+            return thread;
+        });
+        Thread accept = new Thread(this::acceptLoop, "DlnaRelayAccept");
+        accept.setDaemon(true);
+        accept.start();
+    }
+
+    synchronized void stop() {
+        mStopped = true;
+        ServerSocket server = mServerSocket;
+        mServerSocket = null;
+        closeQuietly(server);
+        ExecutorService pool = mPool;
+        mPool = null;
+        if (pool != null) {
+            pool.shutdownNow();
+        }
+        for (Socket socket : mOpenSockets) {
+            closeQuietly(socket);
+        }
+        mOpenSockets.clear();
+        mSource = null;
+    }
+
+    /** Point the relay at the next video. A non-YouTube host is simply never served. */
+    void setSource(String upstreamUrl, String mimeType) {
+        mMimeType = mimeType;
+        mSource = upstreamUrl;
+        mSourceVersion.incrementAndGet();
+    }
+
+    /**
+     * LAN URL for the current source, or null when stopped / off Wi-Fi. A fresh path per source so a
+     * renderer that caches by URL never replays the previous video.
+     */
+    @Nullable
+    String getMediaUrl() {
+        ServerSocket server = mServerSocket;
+        String ip = CastProxyServer.getLocalIpv4();
+        if (server == null || ip == null) {
+            return null;
+        }
+        return "http://" + ip + ":" + server.getLocalPort() + "/v" + mSourceVersion.get() + ".mp4";
+    }
+
+    // ---------------------------------------------------------------------------------
+
+    private void acceptLoop() {
+        ServerSocket server = mServerSocket;
+        while (!mStopped && server != null && !server.isClosed()) {
+            try {
+                Socket socket = server.accept();
+                ExecutorService pool = mPool;
+                if (pool == null) {
+                    closeQuietly(socket);
+                    break;
+                }
+                pool.execute(() -> handle(socket));
+            } catch (IOException e) {
+                if (!mStopped) {
+                    Log.e(TAG, "accept failed: " + e);
+                }
+                break;
+            }
+        }
+    }
+
+    private void handle(Socket socket) {
+        mOpenSockets.add(socket);
+        try {
+            socket.setSoTimeout(SOCKET_TIMEOUT_MS);
+            socket.setTcpNoDelay(true);
+            InputStream in = socket.getInputStream();
+            OutputStream out = socket.getOutputStream();
+
+            String requestLine = readLine(in);
+            if (requestLine == null || requestLine.isEmpty()) {
+                return;
+            }
+            String[] parts = requestLine.split(" ");
+            if (parts.length < 3) {
+                simple(out, 400, "malformed request line");
+                return;
+            }
+            Map<String, String> headers = readHeaders(in);
+            if (headers == null) {
+                simple(out, 400, "malformed headers");
+                return;
+            }
+            String method = parts[0];
+            String path = parts[1];
+            int query = path.indexOf('?');
+            if (query >= 0) {
+                path = path.substring(0, query);
+            }
+            if (!method.equals("GET") && !method.equals("HEAD")) {
+                simple(out, 405, "only GET/HEAD");
+                return;
+            }
+            String source = mSource;
+            if (source == null || !path.startsWith("/v") || !path.endsWith(".mp4")) {
+                simple(out, 404, "no video loaded");
+                return;
+            }
+            if (!SegmentToken.isAllowedUpstream(source)) {
+                simple(out, 403, "upstream host not allowed");
+                return;
+            }
+            relay(out, source, headers.get("range"), method.equals("HEAD"));
+        } catch (IOException e) {
+            Log.d(TAG, "connection dropped: " + e); // renderers abort ranged reads constantly
+        } catch (Exception e) {
+            Log.e(TAG, "handler error: " + e);
+        } finally {
+            mOpenSockets.remove(socket);
+            closeQuietly(socket);
+        }
+    }
+
+    private void relay(OutputStream out, String upstreamUrl, @Nullable String range, boolean headOnly)
+            throws IOException {
+        Request.Builder builder = new Request.Builder().url(upstreamUrl)
+                .header("User-Agent", USER_AGENT)
+                .header("Accept-Encoding", "identity");
+        if (range != null) {
+            builder.header("Range", range); // UNCHANGED - never mirrored into the query string
+        }
+        if (headOnly) {
+            builder.head();
+        }
+        Response upstream;
+        try {
+            // Streaming client: bulk transfers legitimately outlive the shared client's callTimeout.
+            upstream = OkHttpManager.instance().getStreamingClient().newCall(builder.build()).execute();
+        } catch (IOException e) {
+            Log.e(TAG, "upstream fetch failed: " + e);
+            simple(out, 502, "upstream fetch failed");
+            return;
+        }
+        try {
+            int code = upstream.code();
+            StringBuilder head = new StringBuilder();
+            head.append("HTTP/1.1 ").append(code).append(' ').append(reason(code)).append("\r\n");
+            String contentType = upstream.header("Content-Type");
+            head.append("Content-Type: ").append(contentType != null ? contentType : mMimeType).append("\r\n");
+            String length = upstream.header("Content-Length");
+            if (length != null) {
+                head.append("Content-Length: ").append(length).append("\r\n");
+            }
+            String contentRange = upstream.header("Content-Range");
+            if (contentRange != null) {
+                head.append("Content-Range: ").append(contentRange).append("\r\n");
+            }
+            head.append("Accept-Ranges: bytes\r\n");
+            head.append(DLNA_HEADERS);
+            boolean hasBody = !headOnly && upstream.body() != null && code != 204 && code != 304;
+            boolean chunked = hasBody && length == null;
+            if (chunked) {
+                head.append("Transfer-Encoding: chunked\r\n");
+            }
+            head.append("Connection: close\r\n\r\n");
+            try {
+                out.write(head.toString().getBytes(StandardCharsets.ISO_8859_1));
+                if (hasBody) {
+                    copyBody(upstream.body().byteStream(), out, chunked);
+                }
+                out.flush();
+            } catch (IOException e) {
+                Log.d(TAG, "renderer closed mid-stream (normal): " + e);
+            }
+        } finally {
+            upstream.close();
+        }
+    }
+
+    private static void copyBody(InputStream body, OutputStream out, boolean chunked) throws IOException {
+        byte[] buffer = new byte[COPY_BUFFER_BYTES];
+        int read;
+        while ((read = body.read(buffer)) != -1) {
+            if (chunked) {
+                out.write(Integer.toHexString(read).getBytes(StandardCharsets.ISO_8859_1));
+                out.write('\r');
+                out.write('\n');
+                out.write(buffer, 0, read);
+                out.write('\r');
+                out.write('\n');
+            } else {
+                out.write(buffer, 0, read);
+            }
+        }
+        if (chunked) {
+            out.write("0\r\n\r\n".getBytes(StandardCharsets.ISO_8859_1));
+        }
+    }
+
+    // ---------------------------------------------------------------------------------
+    // Minimal HTTP plumbing
+    // ---------------------------------------------------------------------------------
+
+    @Nullable
+    private static String readLine(InputStream in) throws IOException {
+        StringBuilder sb = new StringBuilder(96);
+        int b;
+        while ((b = in.read()) != -1) {
+            if (b == '\n') {
+                int len = sb.length();
+                if (len > 0 && sb.charAt(len - 1) == '\r') {
+                    sb.setLength(len - 1);
+                }
+                return sb.toString();
+            }
+            sb.append((char) b);
+            if (sb.length() > MAX_LINE_BYTES) {
+                throw new IOException("request line too long");
+            }
+        }
+        return sb.length() > 0 ? sb.toString() : null;
+    }
+
+    @Nullable
+    private static Map<String, String> readHeaders(InputStream in) throws IOException {
+        Map<String, String> headers = new HashMap<>();
+        String line;
+        while ((line = readLine(in)) != null) {
+            if (line.isEmpty()) {
+                return headers;
+            }
+            int colon = line.indexOf(':');
+            if (colon <= 0) {
+                return null;
+            }
+            headers.put(line.substring(0, colon).trim().toLowerCase(Locale.US), line.substring(colon + 1).trim());
+        }
+        return null;
+    }
+
+    private static void simple(OutputStream out, int code, String message) {
+        try {
+            byte[] body = message.getBytes(StandardCharsets.UTF_8);
+            String head = "HTTP/1.1 " + code + ' ' + reason(code) + "\r\n"
+                    + "Content-Type: text/plain; charset=utf-8\r\n"
+                    + "Content-Length: " + body.length + "\r\n"
+                    + "Connection: close\r\n\r\n";
+            out.write(head.getBytes(StandardCharsets.ISO_8859_1));
+            out.write(body);
+            out.flush();
+        } catch (IOException e) {
+            // client gone
+        }
+    }
+
+    private static String reason(int code) {
+        switch (code) {
+            case 200: return "OK";
+            case 206: return "Partial Content";
+            case 400: return "Bad Request";
+            case 403: return "Forbidden";
+            case 404: return "Not Found";
+            case 405: return "Method Not Allowed";
+            case 416: return "Range Not Satisfiable";
+            case 502: return "Bad Gateway";
+            default: return "Status";
+        }
+    }
+
+    private static void closeQuietly(@Nullable Closeable closeable) {
+        if (closeable != null) {
+            try {
+                closeable.close();
+            } catch (IOException e) {
+                // ignore
+            }
+        }
+    }
+}
