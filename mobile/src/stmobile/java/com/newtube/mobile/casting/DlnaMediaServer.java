@@ -39,6 +39,8 @@ import okhttp3.Response;
  *
  * <p>Unauthenticated on the LAN by design (a renderer cannot present credentials). It only ever
  * relays the one URL that {@link #setSource} was given, and that URL must be a YouTube host.</p>
+ *
+ * <p>Requests and upstream results are reported through {@link DlnaDebug}.</p>
  */
 final class DlnaMediaServer {
     private static final String TAG = DlnaMediaServer.class.getSimpleName();
@@ -79,6 +81,8 @@ final class DlnaMediaServer {
         Thread accept = new Thread(this::acceptLoop, "DlnaRelayAccept");
         accept.setDaemon(true);
         accept.start();
+        DlnaDebug.log("DLNA relay listening on " + CastProxyServer.getLocalIpv4() + ":"
+                + mServerSocket.getLocalPort());
     }
 
     synchronized void stop() {
@@ -103,6 +107,7 @@ final class DlnaMediaServer {
         mMimeType = mimeType;
         mSource = upstreamUrl;
         mSourceVersion.incrementAndGet();
+        DlnaDebug.log("DLNA relay source set: " + hostOf(upstreamUrl) + " (" + mimeType + ")");
     }
 
     /**
@@ -135,6 +140,7 @@ final class DlnaMediaServer {
             } catch (IOException e) {
                 if (!mStopped) {
                     Log.e(TAG, "accept failed: " + e);
+                    DlnaDebug.log("DLNA relay accept failed: " + e);
                 }
                 break;
             }
@@ -169,24 +175,31 @@ final class DlnaMediaServer {
             if (query >= 0) {
                 path = path.substring(0, query);
             }
+            DlnaDebug.log("TV asked: " + method + " " + path + " range=" + headers.get("range")
+                    + " from " + socket.getInetAddress().getHostAddress());
+            DlnaDebug.trace("DLNA relay request headers: " + headers);
             if (!method.equals("GET") && !method.equals("HEAD")) {
                 simple(out, 405, "only GET/HEAD");
                 return;
             }
             String source = mSource;
             if (source == null || !path.startsWith("/v") || !path.endsWith(".mp4")) {
+                DlnaDebug.log("DLNA relay: 404 (no video loaded or bad path)");
                 simple(out, 404, "no video loaded");
                 return;
             }
             if (!SegmentToken.isAllowedUpstream(source)) {
+                DlnaDebug.log("DLNA relay: 403 upstream host not allowed: " + hostOf(source));
                 simple(out, 403, "upstream host not allowed");
                 return;
             }
             relay(out, source, headers.get("range"), method.equals("HEAD"));
         } catch (IOException e) {
             Log.d(TAG, "connection dropped: " + e); // renderers abort ranged reads constantly
+            DlnaDebug.trace("DLNA relay connection dropped: " + e);
         } catch (Exception e) {
             Log.e(TAG, "handler error: " + e);
+            DlnaDebug.log("DLNA relay handler error: " + e);
         } finally {
             mOpenSockets.remove(socket);
             closeQuietly(socket);
@@ -210,16 +223,18 @@ final class DlnaMediaServer {
             upstream = OkHttpManager.instance().getStreamingClient().newCall(builder.build()).execute();
         } catch (IOException e) {
             Log.e(TAG, "upstream fetch failed: " + e);
+            DlnaDebug.log("DLNA relay: upstream fetch FAILED: " + e);
             simple(out, 502, "upstream fetch failed");
             return;
         }
         try {
             int code = upstream.code();
+            String contentType = upstream.header("Content-Type");
+            String length = upstream.header("Content-Length");
+            DlnaDebug.log("DLNA relay: upstream " + code + " " + contentType + " len=" + length);
             StringBuilder head = new StringBuilder();
             head.append("HTTP/1.1 ").append(code).append(' ').append(reason(code)).append("\r\n");
-            String contentType = upstream.header("Content-Type");
             head.append("Content-Type: ").append(contentType != null ? contentType : mMimeType).append("\r\n");
-            String length = upstream.header("Content-Length");
             if (length != null) {
                 head.append("Content-Length: ").append(length).append("\r\n");
             }
@@ -238,21 +253,25 @@ final class DlnaMediaServer {
             try {
                 out.write(head.toString().getBytes(StandardCharsets.ISO_8859_1));
                 if (hasBody) {
-                    copyBody(upstream.body().byteStream(), out, chunked);
+                    long sent = copyBody(upstream.body().byteStream(), out, chunked);
+                    DlnaDebug.trace("DLNA relay: body finished, " + sent + " bytes sent");
                 }
                 out.flush();
             } catch (IOException e) {
                 Log.d(TAG, "renderer closed mid-stream (normal): " + e);
+                DlnaDebug.trace("DLNA relay: TV closed the stream: " + e);
             }
         } finally {
             upstream.close();
         }
     }
 
-    private static void copyBody(InputStream body, OutputStream out, boolean chunked) throws IOException {
+    private static long copyBody(InputStream body, OutputStream out, boolean chunked) throws IOException {
         byte[] buffer = new byte[COPY_BUFFER_BYTES];
+        long total = 0;
         int read;
         while ((read = body.read(buffer)) != -1) {
+            total += read;
             if (chunked) {
                 out.write(Integer.toHexString(read).getBytes(StandardCharsets.ISO_8859_1));
                 out.write('\r');
@@ -267,6 +286,7 @@ final class DlnaMediaServer {
         if (chunked) {
             out.write("0\r\n\r\n".getBytes(StandardCharsets.ISO_8859_1));
         }
+        return total;
     }
 
     // ---------------------------------------------------------------------------------
@@ -336,6 +356,16 @@ final class DlnaMediaServer {
             case 416: return "Range Not Satisfiable";
             case 502: return "Bad Gateway";
             default: return "Status";
+        }
+    }
+
+    /** Host only: upstream URLs carry signed tokens that do not belong in logs. */
+    private static String hostOf(String url) {
+        try {
+            String host = java.net.URI.create(url).getHost();
+            return host != null ? host : "?";
+        } catch (IllegalArgumentException e) {
+            return "?";
         }
     }
 
