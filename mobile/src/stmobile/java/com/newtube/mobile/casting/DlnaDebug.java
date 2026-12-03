@@ -69,15 +69,20 @@ final class DlnaDebug {
         if (context == null) {
             return;
         }
-        String text;
+        StringBuilder text = new StringBuilder();
         synchronized (RECENT) {
-            text = String.join("\n", RECENT);
+            for (String line : RECENT) {
+                if (text.length() > 0) {
+                    text.append('\n');
+                }
+                text.append(line);
+            }
         }
         try {
             if (sToast != null) {
                 sToast.cancel();
             }
-            sToast = Toast.makeText(context, text, Toast.LENGTH_LONG);
+            sToast = Toast.makeText(context, text.toString(), Toast.LENGTH_LONG);
             sToast.show();
         } catch (RuntimeException e) {
             android.util.Log.e(TAG, "toast failed: " + e);
