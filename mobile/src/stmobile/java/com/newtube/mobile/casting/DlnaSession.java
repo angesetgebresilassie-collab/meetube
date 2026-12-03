@@ -29,6 +29,10 @@ import okhttp3.Response;
  * thread; {@code CastSessionManager} hops to main and re-checks that the session is still current.
  * Player states are reported in Cast v2's vocabulary (PLAYING / BUFFERING / PAUSED / IDLE) so the
  * manager can reuse {@code mapCastV2PlayerState}.</p>
+ *
+ * <p>A SOAP <i>fault</i> (the renderer answered with an HTTP error) is not the same as the renderer
+ * being gone: many receivers fault GetTransportInfo / GetPositionInfo while idle. Only network-level
+ * failures count as "unreachable".</p>
  */
 final class DlnaSession {
 
@@ -48,11 +52,23 @@ final class DlnaSession {
         void onClosed(@Nullable String reason);
     }
 
+    /** The renderer answered, but with an HTTP/UPnP error. It is alive. */
+    private static final class SoapFaultException extends IOException {
+        SoapFaultException(String message) {
+            super(message);
+        }
+    }
+
     private static final String TAG = DlnaSession.class.getSimpleName();
     private static final String AV_TRANSPORT = "urn:schemas-upnp-org:service:AVTransport:1";
     private static final String RENDERING_CONTROL = "urn:schemas-upnp-org:service:RenderingControl:1";
     private static final long POLL_INTERVAL_MS = 2_000;
     private static final int MAX_POLL_FAILURES = 3;
+    /** Renderers often answer Play with a fault while the new URI is still being accepted. */
+    private static final int PLAY_ATTEMPTS = 6;
+    private static final long PLAY_RETRY_DELAY_MS = 700;
+    /** Some renderers reject SetAVTransportURI sent right on the heels of Stop. */
+    private static final long AFTER_STOP_DELAY_MS = 400;
 
     private final String mAvUrl;
     @Nullable private final String mRcUrl;
@@ -85,8 +101,12 @@ final class DlnaSession {
 
     void start() {
         submit(() -> {
+            Log.d(TAG, "DLNA connecting, AVTransport control URL: " + mAvUrl);
             try {
                 transportState();
+            } catch (SoapFaultException e) {
+                // The renderer answered, just not happily (e.g. idle, nothing loaded): it is there.
+                Log.e(TAG, "DLNA renderer faulted the first status request, continuing: " + e);
             } catch (IOException e) {
                 Log.e(TAG, "DLNA renderer unreachable: " + e);
                 reportClosed("unreachable");
@@ -116,18 +136,20 @@ final class DlnaSession {
     // Commands
     // ---------------------------------------------------------------------------------
 
-    /** Stop, set the media, play, and (for a resume) seek once the renderer is actually playing. */
+    /** Stop, set the media, play (retrying while the renderer settles), and seek for a resume. */
     void load(String url, String mimeType, @Nullable String title, long positionMs) {
         submit(() -> {
             try {
                 try {
                     soapAv("Stop", "");
+                    pauseFor(AFTER_STOP_DELAY_MS);
                 } catch (IOException e) {
                     // nothing was loaded yet - normal
                 }
+                Log.d(TAG, "DLNA SetAVTransportURI " + url);
                 soapAv("SetAVTransportURI", "<CurrentURI>" + esc(url) + "</CurrentURI>"
                         + "<CurrentURIMetaData>" + esc(didl(url, mimeType, title)) + "</CurrentURIMetaData>");
-                soapAv("Play", "<Speed>1</Speed>");
+                playWithRetry();
                 if (positionMs > 3_000) {
                     seekWhenPlaying(positionMs);
                 }
@@ -136,6 +158,30 @@ final class DlnaSession {
                 if (!mClosed) mListener.onLoadFailed(String.valueOf(e.getMessage()));
             }
         });
+    }
+
+    /** Play right after SetAVTransportURI is refused by many renderers until they settle. */
+    private void playWithRetry() throws IOException {
+        IOException last = null;
+        for (int attempt = 1; attempt <= PLAY_ATTEMPTS && !mClosed; attempt++) {
+            try {
+                soapAv("Play", "<Speed>1</Speed>");
+                return;
+            } catch (IOException e) {
+                last = e;
+                Log.e(TAG, "DLNA Play attempt " + attempt + "/" + PLAY_ATTEMPTS + " failed: " + e);
+                pauseFor(PLAY_RETRY_DELAY_MS);
+            }
+        }
+        throw last != null ? last : new IOException("Play aborted");
+    }
+
+    private static void pauseFor(long ms) {
+        try {
+            Thread.sleep(ms);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt(); // close() shut the executor down
+        }
     }
 
     void play() {
@@ -205,6 +251,8 @@ final class DlnaSession {
             mListener.onStatus(playerState(state),
                     parseTime(DialDiscovery.extractTag(info, "RelTime")),
                     parseTime(DialDiscovery.extractTag(info, "TrackDuration")));
+        } catch (SoapFaultException e) {
+            mPollFailures = 0; // answered with a fault: alive, just no status to report
         } catch (IOException e) {
             if (++mPollFailures >= MAX_POLL_FAILURES) {
                 reportClosed("Receiver stopped responding");
@@ -242,7 +290,13 @@ final class DlnaSession {
             } catch (InterruptedException e) {
                 return;
             }
-            if ("PLAYING".equalsIgnoreCase(transportState())) {
+            String state;
+            try {
+                state = transportState();
+            } catch (SoapFaultException e) {
+                continue; // the renderer is still busy; keep waiting
+            }
+            if ("PLAYING".equalsIgnoreCase(state)) {
                 soapAv("Seek", "<Unit>REL_TIME</Unit><Target>" + formatTime(positionMs) + "</Target>");
                 return;
             }
@@ -299,7 +353,7 @@ final class DlnaSession {
             if (!response.isSuccessful()) {
                 String code = DialDiscovery.extractTag(text, "errorCode");
                 String description = DialDiscovery.extractTag(text, "errorDescription");
-                throw new IOException(action + " HTTP " + response.code()
+                throw new SoapFaultException(action + " HTTP " + response.code()
                         + (code != null ? " UPnP " + code : "")
                         + (description != null ? " " + description : ""));
             }
