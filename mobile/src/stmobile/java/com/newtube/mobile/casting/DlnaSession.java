@@ -33,6 +33,8 @@ import okhttp3.Response;
  * <p>A SOAP <i>fault</i> (the renderer answered with an HTTP error) is not the same as the renderer
  * being gone: many receivers fault GetTransportInfo / GetPositionInfo while idle. Only network-level
  * failures count as "unreachable".</p>
+ *
+ * <p>Every step is reported through {@link DlnaDebug} (on-screen toasts + dlna-debug.log).</p>
  */
 final class DlnaSession {
 
@@ -83,6 +85,8 @@ final class DlnaSession {
     private volatile boolean mClosed;
     private boolean mClosedReported;
     private int mPollFailures;
+    /** Last transport state logged by the poll, so only changes are reported. */
+    @Nullable private String mLastLoggedState;
 
     DlnaSession(String avTransportUrl, @Nullable String renderingControlUrl, Listener listener) {
         mAvUrl = avTransportUrl;
@@ -93,6 +97,7 @@ final class DlnaSession {
                 .readTimeout(8, TimeUnit.SECONDS)
                 .writeTimeout(8, TimeUnit.SECONDS)
                 .build();
+        DlnaDebug.log("DLNA session created, control URL " + avTransportUrl);
     }
 
     // ---------------------------------------------------------------------------------
@@ -101,17 +106,20 @@ final class DlnaSession {
 
     void start() {
         submit(() -> {
-            Log.d(TAG, "DLNA connecting, AVTransport control URL: " + mAvUrl);
+            DlnaDebug.log("DLNA: asking renderer for transport state");
             try {
-                transportState();
+                String state = transportState();
+                DlnaDebug.log("DLNA: renderer answered, state=" + state);
             } catch (SoapFaultException e) {
                 // The renderer answered, just not happily (e.g. idle, nothing loaded): it is there.
-                Log.e(TAG, "DLNA renderer faulted the first status request, continuing: " + e);
+                DlnaDebug.log("DLNA: renderer fault on first request, continuing: " + e.getMessage());
             } catch (IOException e) {
                 Log.e(TAG, "DLNA renderer unreachable: " + e);
+                DlnaDebug.log("DLNA: UNREACHABLE: " + e);
                 reportClosed("unreachable");
                 return;
             }
+            DlnaDebug.log("DLNA: connected, waiting for the app to load the video");
             mListener.onConnected();
             fetchVolume();
             mExec.scheduleWithFixedDelay(this::poll, POLL_INTERVAL_MS, POLL_INTERVAL_MS, TimeUnit.MILLISECONDS);
@@ -124,6 +132,7 @@ final class DlnaSession {
             return;
         }
         mClosed = true;
+        DlnaDebug.log("DLNA: session closing");
         mExec.shutdownNow();
         try {
             soapAv("Stop", "");
@@ -138,23 +147,29 @@ final class DlnaSession {
 
     /** Stop, set the media, play (retrying while the renderer settles), and seek for a resume. */
     void load(String url, String mimeType, @Nullable String title, long positionMs) {
+        DlnaDebug.log("DLNA: load requested " + mimeType + " @" + positionMs + "ms");
+        DlnaDebug.trace("DLNA media url: " + url);
         submit(() -> {
             try {
                 try {
                     soapAv("Stop", "");
+                    DlnaDebug.trace("DLNA: Stop ok");
                     pauseFor(AFTER_STOP_DELAY_MS);
                 } catch (IOException e) {
-                    // nothing was loaded yet - normal
+                    DlnaDebug.trace("DLNA: Stop before load failed (normal when idle): " + e.getMessage());
                 }
-                Log.d(TAG, "DLNA SetAVTransportURI " + url);
                 soapAv("SetAVTransportURI", "<CurrentURI>" + esc(url) + "</CurrentURI>"
                         + "<CurrentURIMetaData>" + esc(didl(url, mimeType, title)) + "</CurrentURIMetaData>");
+                DlnaDebug.log("DLNA: SetAVTransportURI accepted");
                 playWithRetry();
                 if (positionMs > 3_000) {
                     seekWhenPlaying(positionMs);
                 }
+                scheduleStateReport(3);
+                scheduleStateReport(8);
             } catch (IOException e) {
                 Log.e(TAG, "DLNA load failed: " + e);
+                DlnaDebug.log("DLNA: LOAD FAILED: " + e.getMessage());
                 if (!mClosed) mListener.onLoadFailed(String.valueOf(e.getMessage()));
             }
         });
@@ -166,14 +181,37 @@ final class DlnaSession {
         for (int attempt = 1; attempt <= PLAY_ATTEMPTS && !mClosed; attempt++) {
             try {
                 soapAv("Play", "<Speed>1</Speed>");
+                DlnaDebug.log("DLNA: Play accepted (attempt " + attempt + ")");
                 return;
             } catch (IOException e) {
                 last = e;
-                Log.e(TAG, "DLNA Play attempt " + attempt + "/" + PLAY_ATTEMPTS + " failed: " + e);
+                DlnaDebug.log("DLNA: Play " + attempt + "/" + PLAY_ATTEMPTS + " failed: " + e.getMessage());
                 pauseFor(PLAY_RETRY_DELAY_MS);
             }
         }
         throw last != null ? last : new IOException("Play aborted");
+    }
+
+    /** A few seconds after Play, report what the renderer says it is doing. */
+    private void scheduleStateReport(int afterSeconds) {
+        try {
+            mExec.schedule(() -> {
+                if (mClosed) {
+                    return;
+                }
+                try {
+                    String state = transportState();
+                    String info = soapAv("GetPositionInfo", "");
+                    DlnaDebug.log("DLNA +" + afterSeconds + "s: state=" + state
+                            + " pos=" + DialDiscovery.extractTag(info, "RelTime")
+                            + " dur=" + DialDiscovery.extractTag(info, "TrackDuration"));
+                } catch (IOException e) {
+                    DlnaDebug.log("DLNA +" + afterSeconds + "s: status failed: " + e.getMessage());
+                }
+            }, afterSeconds, TimeUnit.SECONDS);
+        } catch (RuntimeException e) {
+            // executor already shut down by close()
+        }
     }
 
     private static void pauseFor(long ms) {
@@ -210,7 +248,7 @@ final class DlnaSession {
                 soap(mRcUrl, RENDERING_CONTROL, "SetVolume", "<InstanceID>0</InstanceID><Channel>Master</Channel>"
                         + "<DesiredVolume>" + volume + "</DesiredVolume>");
             } catch (IOException e) {
-                Log.e(TAG, "DLNA SetVolume failed: " + e);
+                DlnaDebug.trace("DLNA SetVolume failed: " + e);
             }
         });
     }
@@ -219,8 +257,9 @@ final class DlnaSession {
         submit(() -> {
             try {
                 soapAv(action, args);
+                DlnaDebug.trace("DLNA " + action + " ok");
             } catch (IOException e) {
-                Log.e(TAG, "DLNA " + action + " failed: " + e);
+                DlnaDebug.log("DLNA: " + action + " failed: " + e.getMessage());
             }
         });
     }
@@ -248,13 +287,20 @@ final class DlnaSession {
             String state = transportState();
             String info = soapAv("GetPositionInfo", "");
             mPollFailures = 0;
+            if (!state.equals(mLastLoggedState)) {
+                mLastLoggedState = state;
+                DlnaDebug.log("DLNA: transport state -> " + state);
+            }
             mListener.onStatus(playerState(state),
                     parseTime(DialDiscovery.extractTag(info, "RelTime")),
                     parseTime(DialDiscovery.extractTag(info, "TrackDuration")));
         } catch (SoapFaultException e) {
             mPollFailures = 0; // answered with a fault: alive, just no status to report
+            DlnaDebug.trace("DLNA poll fault: " + e.getMessage());
         } catch (IOException e) {
+            DlnaDebug.trace("DLNA poll failed (" + (mPollFailures + 1) + "/" + MAX_POLL_FAILURES + "): " + e);
             if (++mPollFailures >= MAX_POLL_FAILURES) {
+                DlnaDebug.log("DLNA: renderer stopped responding");
                 reportClosed("Receiver stopped responding");
             }
         }
@@ -298,9 +344,11 @@ final class DlnaSession {
             }
             if ("PLAYING".equalsIgnoreCase(state)) {
                 soapAv("Seek", "<Unit>REL_TIME</Unit><Target>" + formatTime(positionMs) + "</Target>");
+                DlnaDebug.log("DLNA: resumed at " + formatTime(positionMs));
                 return;
             }
         }
+        DlnaDebug.log("DLNA: renderer never reached PLAYING, resume seek skipped");
     }
 
     private void reportClosed(@Nullable String reason) {
