@@ -11,6 +11,7 @@ import java.io.Closeable;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.net.InetSocketAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
 import java.nio.charset.StandardCharsets;
@@ -42,7 +43,10 @@ import okhttp3.Response;
  * <p>Unauthenticated on the LAN by design (a renderer cannot present credentials). It only ever
  * relays the one URL that {@link #setSource} was given, and that URL must be a YouTube host.</p>
  *
- * <p>Requests and upstream results are reported through {@link DlnaDebug}.</p>
+ * <p>Requests and upstream results are reported through {@link DlnaDebug}. Every {@link #setSource}
+ * also runs a self-test: the phone requests the first two bytes of its own LAN URL over a raw socket
+ * and logs the status line, so "is the relay actually serving the video?" is answered independently
+ * of the TV.</p>
  */
 final class DlnaMediaServer {
     private static final String TAG = DlnaMediaServer.class.getSimpleName();
@@ -110,6 +114,7 @@ final class DlnaMediaServer {
         mSource = upstreamUrl;
         mSourceVersion.incrementAndGet();
         DlnaDebug.log("DLNA relay source set: " + hostOf(upstreamUrl) + " (" + mimeType + ")");
+        runSelfTest();
     }
 
     /**
@@ -124,6 +129,40 @@ final class DlnaMediaServer {
             return null;
         }
         return "http://" + ip + ":" + server.getLocalPort() + "/v" + mSourceVersion.get() + ".mp4";
+    }
+
+    /**
+     * Ask our own relay for the first two bytes over a raw socket (so Android's cleartext policy and
+     * HTTP client behavior cannot interfere) and log the status line. Tells apart "the relay serves
+     * the video" from "the TV never gets it".
+     */
+    private void runSelfTest() {
+        ServerSocket server = mServerSocket;
+        String ip = CastProxyServer.getLocalIpv4();
+        if (server == null || ip == null) {
+            DlnaDebug.log("DLNA relay self-test skipped: no server or no LAN address");
+            return;
+        }
+        int port = server.getLocalPort();
+        int version = mSourceVersion.get();
+        Thread test = new Thread(() -> {
+            try (Socket socket = new Socket()) {
+                socket.connect(new InetSocketAddress(ip, port), 4_000);
+                socket.setSoTimeout(15_000);
+                String request = "GET /v" + version + ".mp4 HTTP/1.1\r\n"
+                        + "Host: " + ip + ":" + port + "\r\n"
+                        + "Range: bytes=0-1\r\n"
+                        + "Connection: close\r\n\r\n";
+                socket.getOutputStream().write(request.getBytes(StandardCharsets.ISO_8859_1));
+                socket.getOutputStream().flush();
+                String status = readLine(socket.getInputStream());
+                DlnaDebug.log("DLNA relay SELF-TEST on " + ip + ":" + port + " -> " + status);
+            } catch (IOException e) {
+                DlnaDebug.log("DLNA relay SELF-TEST FAILED on " + ip + ":" + port + ": " + e);
+            }
+        }, "DlnaRelaySelfTest");
+        test.setDaemon(true);
+        test.start();
     }
 
     // ---------------------------------------------------------------------------------
