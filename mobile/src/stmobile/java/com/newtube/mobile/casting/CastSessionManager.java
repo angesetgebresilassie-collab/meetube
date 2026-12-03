@@ -63,6 +63,9 @@ import io.reactivex.rxjava3.schedulers.Schedulers;
  * <p>The Lounge sender implementation lives in the MediaServiceCore fork and may not have landed
  * yet: {@code getCastSenderService()} defaults to null. Lounge paths null-check it and degrade
  * gracefully ({@link #isSenderAvailable()} gates the UI affordances); Routes A and C never need it.</p>
+ *
+ * <p>The DLNA route reports its route choice, session end reasons and the whole load pipeline
+ * (stream formats offered, the one picked, every failure) through {@link DlnaDebug}.</p>
  */
 public class CastSessionManager {
 
@@ -246,6 +249,12 @@ public class CastSessionManager {
         for (CastTarget route : routes) {
             if (isSelfContained(route) || isSenderAvailable()) usable.add(route);
         }
+        StringBuilder order = new StringBuilder();
+        for (CastTarget route : usable) {
+            if (order.length() > 0) order.append(" > ");
+            order.append(route.getRoute());
+        }
+        DlnaDebug.log("Cast route plan: " + (usable.isEmpty() ? "NONE usable" : order));
         if (usable.isEmpty()) return false;
         cancelRouteResolution();
         return startNextRoute(new CastRoutePlan(usable), null);
@@ -293,6 +302,11 @@ public class CastSessionManager {
     private void endSession(@Nullable String reason) {
         CastRoutePlan plan = mRoutePlan;
         boolean fallback = mFallbackArmed && reason != null && plan != null && plan.hasNext();
+        CastTarget ended = mTarget;
+        if (ended != null && ended.getRoute() == CastTarget.Route.DLNA) {
+            DlnaDebug.log("DLNA session ended, reason=" + reason
+                    + (fallback ? " (falling back to the next route)" : ""));
+        }
         mRoutePlan = null;
         mFallbackArmed = false; // the next route installs its own remaining fallback plan
         mFallbackSessionEnabled = false;
@@ -621,6 +635,7 @@ public class CastSessionManager {
         if (!mFallbackSessionEnabled || plan == null || !plan.hasNext()) {
             return false;
         }
+        DlnaDebug.log("Load failed (" + reason + "), switching to the next route");
         mFallbackArmed = false;
         mFallbackSessionEnabled = false;
         startNextRoute(plan, reason);
@@ -646,6 +661,7 @@ public class CastSessionManager {
             return false;
         }
         CastTarget target = plan.next();
+        DlnaDebug.log("Cast: trying route " + target.getRoute() + " (" + target.getReceiverApp() + ")");
         if (reason != null) {
             MessageHelpers.showMessage(mContext, target.getReceiverApp() == CastTarget.ReceiverApp.SMARTTUBE
                     ? R.string.mobile_cast_trying_smarttube
@@ -1393,6 +1409,25 @@ public class CastSessionManager {
         return best;
     }
 
+    /** One line per offered URL format (itag, mime, height, has url) for the on-screen debug log. */
+    private static String describeFormats(@Nullable List<MediaFormat> formats) {
+        if (formats == null) {
+            return "formats=null";
+        }
+        StringBuilder sb = new StringBuilder("formats=").append(formats.size());
+        int shown = 0;
+        for (MediaFormat format : formats) {
+            if (shown++ >= 8) {
+                sb.append(" ...");
+                break;
+            }
+            sb.append(" [").append(format.getITag()).append(' ').append(format.getMimeType())
+                    .append(' ').append(format.getHeight()).append('p')
+                    .append(TextUtils.isEmpty(format.getUrl()) ? " nourl" : "").append(']');
+        }
+        return sb.toString();
+    }
+
     private class DlnaConnection implements Connection, DlnaSession.Listener {
         /** Playback state reported before this long after a load is the renderer still starting up. */
         private static final long LOAD_SETTLE_MS = 10_000;
@@ -1419,6 +1454,7 @@ public class CastSessionManager {
 
         @Override
         public void start() {
+            DlnaDebug.log("DLNA connection starting for " + mDlnaTarget.getName());
             // Off-main: the relay binds a server socket.
             Thread starter = new Thread(() -> {
                 String failure = null;
@@ -1426,10 +1462,12 @@ public class CastSessionManager {
                     mServer.start();
                 } catch (IOException e) {
                     Log.e(TAG, "DLNA relay failed to start: " + e);
+                    DlnaDebug.log("DLNA: relay failed to start: " + e);
                     failure = mContext.getString(R.string.mobile_cast_dlna_unreachable);
                 }
                 if (failure == null && mServer.getMediaUrl() == null) {
                     // Bound but no LAN IPv4: the renderer could never reach us.
+                    DlnaDebug.log("DLNA: phone has no LAN IPv4 address (is Wi-Fi on?)");
                     failure = mContext.getString(R.string.mobile_cast_direct_no_wifi);
                 }
                 if (failure != null) {
@@ -1493,7 +1531,10 @@ public class CastSessionManager {
                 if (isCurrent(this)) {
                     // Same flow as Lounge TYPE_CONNECTED; the activity's onCastSessionStarted
                     // then calls loadVideo(videoId, positionMs).
+                    DlnaDebug.log("DLNA: session connected, app will now load the video");
                     handleConnected();
+                } else {
+                    DlnaDebug.log("DLNA: connected callback ignored (session already replaced)");
                 }
             });
         }
@@ -1536,6 +1577,7 @@ public class CastSessionManager {
         public void onLoadFailed(String detail) {
             mMainHandler.post(() -> {
                 if (isCurrent(this)) {
+                    DlnaDebug.log("DLNA: renderer refused the video: " + detail);
                     failLoad(mContext.getString(R.string.mobile_cast_dlna_load_failed));
                 }
             });
@@ -1545,6 +1587,7 @@ public class CastSessionManager {
         public void onClosed(@Nullable String reason) {
             mMainHandler.post(() -> {
                 if (isCurrent(this)) {
+                    DlnaDebug.log("DLNA: renderer connection closed: " + reason);
                     endSession("unreachable".equals(reason)
                             ? mContext.getString(R.string.mobile_cast_dlna_unreachable) : reason);
                 }
@@ -1555,6 +1598,7 @@ public class CastSessionManager {
 
         @Override
         public void loadVideo(String videoId, long positionMs) {
+            DlnaDebug.log("DLNA: resolving YouTube streams for " + videoId);
             if (mLoadAction != null && !mLoadAction.isDisposed()) {
                 mLoadAction.dispose();
             }
@@ -1577,6 +1621,8 @@ public class CastSessionManager {
                         mServer.setSource(prepared.mUrl, prepared.mMimeType);
                         String mediaUrl = mServer.getMediaUrl();
                         if (session == null || mediaUrl == null) {
+                            DlnaDebug.log("DLNA: cannot hand the TV a URL (session="
+                                    + (session != null) + ", mediaUrl=" + mediaUrl + ")");
                             failLoad(mContext.getString(R.string.mobile_cast_direct_no_wifi));
                             return;
                         }
@@ -1586,6 +1632,7 @@ public class CastSessionManager {
                             return;
                         }
                         Log.e(TAG, "DLNA load failed: " + error);
+                        DlnaDebug.log("DLNA: resolving the video FAILED: " + error);
                         failLoad(error instanceof DirectCastRefusedException
                                 ? error.getMessage()
                                 : mContext.getString(R.string.mobile_cast_dlna_load_failed));
@@ -1594,14 +1641,19 @@ public class CastSessionManager {
 
         /** io thread: policy checks + pick the progressive stream. Throws to refuse. */
         private PreparedDlnaLoad prepareLoad(MediaItemFormatInfo formatInfo) {
+            List<MediaFormat> formats = formatInfo.getUrlFormats();
+            DlnaDebug.log("DLNA: YouTube answered, live=" + formatInfo.isLive() + " " + describeFormats(formats));
             if (formatInfo.isLive()) {
                 throw new DirectCastRefusedException(
                         mContext.getString(R.string.mobile_cast_direct_live_unsupported));
             }
-            MediaFormat format = pickProgressiveFormat(formatInfo.getUrlFormats());
+            MediaFormat format = pickProgressiveFormat(formats);
             if (format == null) {
+                DlnaDebug.log("DLNA: no muxed H.264 MP4 among the offered formats");
                 throw new DirectCastRefusedException(mContext.getString(R.string.mobile_cast_dlna_no_stream));
             }
+            DlnaDebug.log("DLNA: picked itag " + format.getITag() + " " + format.getMimeType()
+                    + " " + format.getHeight() + "p");
             String mime = format.getMimeType();
             int semicolon = mime.indexOf(';');
             String mimeType = (semicolon > 0 ? mime.substring(0, semicolon) : mime).trim();
@@ -1610,6 +1662,7 @@ public class CastSessionManager {
 
         /** Same contract as the Cast v2 route: idle state first, then fallback or toast. */
         private void failLoad(String reason) {
+            DlnaDebug.log("DLNA: load failed, showing: " + reason);
             mState = RemoteControlService.STATE_IDLE;
             notifyState();
             if (!maybeStartFallbackForLoad(reason)) {
