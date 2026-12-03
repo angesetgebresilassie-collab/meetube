@@ -33,9 +33,11 @@ import okhttp3.Response;
  * and the phone relays the bytes through the app's own network path. No transcoding.
  *
  * <p>Single slot, like {@code CastProxyServer}'s manifest: {@link #setSource} swaps the upstream URL
- * for the next video. The inbound {@code Range} header passes through to upstream UNCHANGED and is
- * never copied into the query string (the GOOGLEVIDEO_RANGE_QUERY post-mortem in HANDOFF.md).
- * Responses carry the DLNA streaming headers many TVs insist on.</p>
+ * for the next video. Because there is exactly one video, the request path is NOT matched: whatever
+ * path a renderer asks for (some rewrite, re-encode or probe other paths) gets the current video.
+ * The inbound {@code Range} header passes through to upstream UNCHANGED and is never copied into
+ * the query string (the GOOGLEVIDEO_RANGE_QUERY post-mortem in HANDOFF.md). Responses carry the DLNA
+ * streaming headers many TVs insist on.</p>
  *
  * <p>Unauthenticated on the LAN by design (a renderer cannot present credentials). It only ever
  * relays the one URL that {@link #setSource} was given, and that URL must be a YouTube host.</p>
@@ -171,10 +173,6 @@ final class DlnaMediaServer {
             }
             String method = parts[0];
             String path = parts[1];
-            int query = path.indexOf('?');
-            if (query >= 0) {
-                path = path.substring(0, query);
-            }
             DlnaDebug.log("TV asked: " + method + " " + path + " range=" + headers.get("range")
                     + " from " + socket.getInetAddress().getHostAddress());
             DlnaDebug.trace("DLNA relay request headers: " + headers);
@@ -183,10 +181,14 @@ final class DlnaMediaServer {
                 return;
             }
             String source = mSource;
-            if (source == null || !path.startsWith("/v") || !path.endsWith(".mp4")) {
-                DlnaDebug.log("DLNA relay: 404 (no video loaded or bad path)");
+            if (source == null) {
+                DlnaDebug.log("DLNA relay: 404, no video set on the relay for " + path);
                 simple(out, 404, "no video loaded");
                 return;
+            }
+            if (!path.startsWith("/v") || !path.endsWith(".mp4")) {
+                // One video per relay, so any path gets it; just note that the TV asked for another.
+                DlnaDebug.log("DLNA relay: unexpected path " + path + ", serving the current video");
             }
             if (!SegmentToken.isAllowedUpstream(source)) {
                 DlnaDebug.log("DLNA relay: 403 upstream host not allowed: " + hostOf(source));
