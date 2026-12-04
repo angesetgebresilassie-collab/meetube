@@ -40,6 +40,11 @@ import okhttp3.Response;
  * the query string (the GOOGLEVIDEO_RANGE_QUERY post-mortem in HANDOFF.md). Responses carry the DLNA
  * streaming headers many TVs insist on.</p>
  *
+ * <p>HEAD is answered WITHOUT a HEAD upstream: googlevideo does not reliably support HEAD, and a
+ * renderer that probes with HEAD first (most do) would give up on the refusal. The relay asks
+ * upstream for {@code Range: bytes=0-0} instead and answers {@code 200} with the full
+ * {@code Content-Length} taken from the {@code Content-Range} total.</p>
+ *
  * <p>Unauthenticated on the LAN by design (a renderer cannot present credentials). It only ever
  * relays the one URL that {@link #setSource} was given, and that URL must be a YouTube host.</p>
  *
@@ -234,7 +239,11 @@ final class DlnaMediaServer {
                 simple(out, 403, "upstream host not allowed");
                 return;
             }
-            relay(out, source, headers.get("range"), method.equals("HEAD"));
+            if (method.equals("HEAD")) {
+                relayHead(out, source);
+            } else {
+                relay(out, source, headers.get("range"));
+            }
         } catch (IOException e) {
             Log.d(TAG, "connection dropped: " + e); // renderers abort ranged reads constantly
             DlnaDebug.trace("DLNA relay connection dropped: " + e);
@@ -247,16 +256,71 @@ final class DlnaMediaServer {
         }
     }
 
-    private void relay(OutputStream out, String upstreamUrl, @Nullable String range, boolean headOnly)
-            throws IOException {
+    /**
+     * Answer a HEAD without sending HEAD upstream: ask for the first byte and report the total size.
+     * The renderer gets 200 + Content-Length + Accept-Ranges, which is all a probe needs.
+     */
+    private void relayHead(OutputStream out, String upstreamUrl) throws IOException {
+        Request request = new Request.Builder().url(upstreamUrl)
+                .header("User-Agent", USER_AGENT)
+                .header("Accept-Encoding", "identity")
+                .header("Range", "bytes=0-0")
+                .build();
+        Response upstream;
+        try {
+            upstream = OkHttpManager.instance().getStreamingClient().newCall(request).execute();
+        } catch (IOException e) {
+            Log.e(TAG, "upstream HEAD probe failed: " + e);
+            DlnaDebug.log("DLNA relay: upstream probe FAILED: " + e);
+            simple(out, 502, "upstream fetch failed");
+            return;
+        }
+        try {
+            int code = upstream.code();
+            String total = null;
+            String contentRange = upstream.header("Content-Range");
+            if (contentRange != null) {
+                int slash = contentRange.lastIndexOf('/');
+                if (slash >= 0) {
+                    total = contentRange.substring(slash + 1).trim();
+                }
+            }
+            if (total == null || "*".equals(total)) {
+                total = upstream.header("Content-Length");
+            }
+            String contentType = upstream.header("Content-Type");
+            DlnaDebug.log("DLNA relay: HEAD answered from a 1-byte probe, upstream " + code
+                    + " total=" + total + " " + contentType);
+            if (code >= 400) {
+                simple(out, code == 403 ? 403 : 502, "upstream refused the probe");
+                return;
+            }
+            StringBuilder head = new StringBuilder();
+            head.append("HTTP/1.1 200 OK\r\n");
+            head.append("Content-Type: ").append(contentType != null ? contentType : mMimeType).append("\r\n");
+            if (total != null) {
+                head.append("Content-Length: ").append(total).append("\r\n");
+            }
+            head.append("Accept-Ranges: bytes\r\n");
+            head.append(DLNA_HEADERS);
+            head.append("Connection: close\r\n\r\n");
+            try {
+                out.write(head.toString().getBytes(StandardCharsets.ISO_8859_1));
+                out.flush();
+            } catch (IOException e) {
+                DlnaDebug.trace("DLNA relay: TV closed after HEAD: " + e);
+            }
+        } finally {
+            upstream.close(); // never read the 1-byte body: nothing to send for a HEAD
+        }
+    }
+
+    private void relay(OutputStream out, String upstreamUrl, @Nullable String range) throws IOException {
         Request.Builder builder = new Request.Builder().url(upstreamUrl)
                 .header("User-Agent", USER_AGENT)
                 .header("Accept-Encoding", "identity");
         if (range != null) {
             builder.header("Range", range); // UNCHANGED - never mirrored into the query string
-        }
-        if (headOnly) {
-            builder.head();
         }
         Response upstream;
         try {
@@ -285,7 +349,7 @@ final class DlnaMediaServer {
             }
             head.append("Accept-Ranges: bytes\r\n");
             head.append(DLNA_HEADERS);
-            boolean hasBody = !headOnly && upstream.body() != null && code != 204 && code != 304;
+            boolean hasBody = upstream.body() != null && code != 204 && code != 304;
             boolean chunked = hasBody && length == null;
             if (chunked) {
                 head.append("Transfer-Encoding: chunked\r\n");
