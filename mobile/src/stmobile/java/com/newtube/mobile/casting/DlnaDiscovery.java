@@ -34,6 +34,11 @@ import okhttp3.Response;
  * <p>Same shape as {@link DialDiscovery}: a private worker thread, one short-lived probe thread per
  * answering device so rows appear incrementally, and listener callbacks posted to main. Devices
  * without an AVTransport service are not renderers and are dropped.</p>
+ *
+ * <p>Control URLs are resolved by hand ({@link #resolve}): many renderers publish a relative control
+ * path with a colon in its first segment (for example
+ * {@code _urn:schemas-upnp-org:service:AVTransport_control}), which {@link URI#resolve} rejects as an
+ * invalid scheme and which then used to be stored unresolved, so the session could never reach the TV.</p>
  */
 public class DlnaDiscovery {
 
@@ -177,6 +182,10 @@ public class DlnaDiscovery {
                 xml = response.body().string();
             }
             CastTarget target = parseDescription(location, xml);
+            if (target != null) {
+                DlnaDebug.log("DLNA renderer found: " + target.getName() + " control="
+                        + target.getDlnaControlUrl());
+            }
             if (target != null && !mStopped) {
                 mMainHandler.post(() -> {
                     if (!mStopped) listener.onTargetFound(target);
@@ -194,7 +203,7 @@ public class DlnaDiscovery {
             return null;
         }
         String urlBase = DialDiscovery.extractTag(xml, "URLBase");
-        String base = TextUtils.isEmpty(urlBase) ? location : urlBase;
+        String base = TextUtils.isEmpty(urlBase) ? location : urlBase.trim();
         String avTransport = null;
         String renderingControl = null;
         Matcher services = Pattern.compile("<service(?:\\s[^>]*)?>(.*?)</service>",
@@ -207,9 +216,9 @@ public class DlnaDiscovery {
                 continue;
             }
             if (avTransport == null && type.contains(":service:AVTransport:")) {
-                avTransport = resolve(base, control);
+                avTransport = resolve(base, location, control.trim());
             } else if (renderingControl == null && type.contains(":service:RenderingControl:")) {
-                renderingControl = resolve(base, control);
+                renderingControl = resolve(base, location, control.trim());
             }
         }
         if (avTransport == null) {
@@ -223,12 +232,58 @@ public class DlnaDiscovery {
         return CastTarget.fromDlna(name, host, avTransport, renderingControl);
     }
 
-    private static String resolve(String base, String path) {
+    /**
+     * Turn a {@code controlURL} into an absolute URL. Done by hand because {@link URI#resolve} cannot
+     * take a relative path whose first segment contains a colon (it reads {@code _urn:schemas...} as a
+     * scheme and throws), and that is exactly what many renderers publish.
+     *
+     * <ul>
+     *   <li>already absolute ({@code http(s)://...}): used as is</li>
+     *   <li>starts with {@code /}: the base's scheme + authority + the path</li>
+     *   <li>otherwise: the base's scheme + authority + the base path's directory + the path</li>
+     * </ul>
+     *
+     * The base is {@code URLBase} when it is a usable absolute URL, else the description's LOCATION.
+     * If the URLBase names a different host than the device that answered (some firmwares report
+     * 127.0.0.1 or a stale address), the LOCATION is used instead.
+     */
+    static String resolve(String base, String location, String path) {
+        if (path.regionMatches(true, 0, "http://", 0, 7)
+                || path.regionMatches(true, 0, "https://", 0, 8)) {
+            return path;
+        }
+        String usable = usableBase(base, location);
         try {
-            return new URI(base).resolve(path).toString();
+            URI uri = new URI(usable);
+            String origin = uri.getScheme() + "://" + uri.getRawAuthority();
+            if (path.startsWith("/")) {
+                return origin + path;
+            }
+            String basePath = uri.getRawPath();
+            if (basePath == null || basePath.isEmpty()) {
+                basePath = "/";
+            }
+            int slash = basePath.lastIndexOf('/');
+            String directory = slash >= 0 ? basePath.substring(0, slash + 1) : "/";
+            return origin + directory + path;
         } catch (Exception e) {
             return path;
         }
+    }
+
+    /** URLBase when it is absolute http(s) and points at the same host as LOCATION; else LOCATION. */
+    private static String usableBase(String base, String location) {
+        if (base == null || base.equals(location)) {
+            return location;
+        }
+        boolean http = base.regionMatches(true, 0, "http://", 0, 7)
+                || base.regionMatches(true, 0, "https://", 0, 8);
+        if (!http) {
+            return location;
+        }
+        String baseHost = hostOf(base);
+        String locationHost = hostOf(location);
+        return baseHost != null && baseHost.equals(locationHost) ? base : location;
     }
 
     @Nullable
