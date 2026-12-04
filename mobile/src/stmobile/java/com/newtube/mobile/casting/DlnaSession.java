@@ -32,9 +32,10 @@ import okhttp3.Response;
  *
  * <p>A SOAP <i>fault</i> (the renderer answered with an HTTP error) is not the same as the renderer
  * being gone: many receivers fault GetTransportInfo / GetPositionInfo while idle. Only network-level
- * failures count as "unreachable".</p>
+ * failures count as "unreachable". A control URL that is not a URL at all is reported loudly as
+ * unreachable too, instead of killing the worker task silently.</p>
  *
- * <p>Every step is reported through {@link DlnaDebug} (on-screen toasts + dlna-debug.log).</p>
+ * <p>Every step is reported through {@link DlnaDebug} (on-screen toasts + dlna-debug.log + /log).</p>
  */
 final class DlnaSession {
 
@@ -113,7 +114,7 @@ final class DlnaSession {
             } catch (SoapFaultException e) {
                 // The renderer answered, just not happily (e.g. idle, nothing loaded): it is there.
                 DlnaDebug.log("DLNA: renderer fault on first request, continuing: " + e.getMessage());
-            } catch (IOException e) {
+            } catch (IOException | RuntimeException e) {
                 Log.e(TAG, "DLNA renderer unreachable: " + e);
                 DlnaDebug.log("DLNA: UNREACHABLE: " + e);
                 reportClosed("unreachable");
@@ -136,7 +137,7 @@ final class DlnaSession {
         mExec.shutdownNow();
         try {
             soapAv("Stop", "");
-        } catch (IOException e) {
+        } catch (IOException | RuntimeException e) {
             // the TV may already be gone
         }
     }
@@ -391,11 +392,17 @@ final class DlnaSession {
                 + "s:encodingStyle=\"http://schemas.xmlsoap.org/soap/encoding/\">"
                 + "<s:Body><u:" + action + " xmlns:u=\"" + serviceType + "\">" + args
                 + "</u:" + action + "></s:Body></s:Envelope>";
-        Request request = new Request.Builder().url(url)
-                .header("SOAPACTION", "\"" + serviceType + "#" + action + "\"")
-                .post(RequestBody.create(body.getBytes(StandardCharsets.UTF_8),
-                        MediaType.get("text/xml; charset=\"utf-8\"")))
-                .build();
+        Request request;
+        try {
+            request = new Request.Builder().url(url)
+                    .header("SOAPACTION", "\"" + serviceType + "#" + action + "\"")
+                    .post(RequestBody.create(body.getBytes(StandardCharsets.UTF_8),
+                            MediaType.get("text/xml; charset=\"utf-8\"")))
+                    .build();
+        } catch (IllegalArgumentException e) {
+            // OkHttp throws this (not an IOException) for a malformed URL; it must not kill the worker silently.
+            throw new IOException("control URL is not a valid URL: " + url);
+        }
         try (Response response = mHttp.newCall(request).execute()) {
             String text = response.body() != null ? response.body().string() : "";
             if (!response.isSuccessful()) {
