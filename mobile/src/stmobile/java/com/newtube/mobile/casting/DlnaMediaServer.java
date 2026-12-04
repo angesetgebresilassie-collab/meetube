@@ -45,6 +45,10 @@ import okhttp3.Response;
  * upstream for {@code Range: bytes=0-0} instead and answers {@code 200} with the full
  * {@code Content-Length} taken from the {@code Content-Range} total.</p>
  *
+ * <p>Debug page: {@code GET /log} always returns the DLNA debug trail as plain text, and any request
+ * made while NO video is set (a browser pointed at the relay, say) gets a 404 whose body is that same
+ * trail, so the reason no video was set is readable right there.</p>
+ *
  * <p>Unauthenticated on the LAN by design (a renderer cannot present credentials). It only ever
  * relays the one URL that {@link #setSource} was given, and that URL must be a YouTube host.</p>
  *
@@ -93,7 +97,7 @@ final class DlnaMediaServer {
         accept.setDaemon(true);
         accept.start();
         DlnaDebug.log("DLNA relay listening on " + CastProxyServer.getLocalIpv4() + ":"
-                + mServerSocket.getLocalPort());
+                + mServerSocket.getLocalPort() + "  (open /log there in a browser)");
     }
 
     synchronized void stop() {
@@ -217,6 +221,11 @@ final class DlnaMediaServer {
             }
             String method = parts[0];
             String path = parts[1];
+            if (path.startsWith("/log")) {
+                // The debug page: read the whole trail from any browser on the Wi-Fi.
+                simple(out, 200, "MeeTube DLNA debug log (newest last)\n\n" + DlnaDebug.dump());
+                return;
+            }
             DlnaDebug.log("TV asked: " + method + " " + path + " range=" + headers.get("range")
                     + " from " + socket.getInetAddress().getHostAddress());
             DlnaDebug.trace("DLNA relay request headers: " + headers);
@@ -227,7 +236,8 @@ final class DlnaMediaServer {
             String source = mSource;
             if (source == null) {
                 DlnaDebug.log("DLNA relay: 404, no video set on the relay for " + path);
-                simple(out, 404, "no video loaded");
+                simple(out, 404, "No video is set on the relay yet, so there is nothing to serve.\n"
+                        + "The log below shows why the app never handed it a video.\n\n" + DlnaDebug.dump());
                 return;
             }
             if (!path.startsWith("/v") || !path.endsWith(".mp4")) {
