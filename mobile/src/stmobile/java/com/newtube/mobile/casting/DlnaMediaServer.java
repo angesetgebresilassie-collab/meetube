@@ -36,10 +36,12 @@ import okhttp3.Response;
  *
  * <ul>
  *   <li>{@link #setSource}: a single muxed progressive MP4, relayed byte for byte. HEAD is answered
- *       from a 1-byte ranged GET (googlevideo does not reliably accept HEAD).</li>
+ *       from a 1-byte ranged GET (googlevideo does not reliably accept HEAD). The TV seeks it itself
+ *       with byte ranges.</li>
  *   <li>{@link #setMuxSource}: separate YouTube video + audio tracks, remuxed on the fly into one
- *       MPEG transport stream by {@link DlnaTsMuxer} (YouTube no longer offers a muxed MP4). No length,
- *       no seeking.</li>
+ *       MPEG transport stream by {@link DlnaTsMuxer} (YouTube no longer offers a muxed MP4). The TV
+ *       cannot seek that stream, so a seek or a quality change is a new {@code setMuxSource} at the
+ *       wanted position (a new URL, so the previous stream is cancelled).</li>
  * </ul>
  *
  * <p>Single slot, like {@code CastProxyServer}'s manifest. Because there is exactly one video, the
@@ -55,6 +57,12 @@ import okhttp3.Response;
  */
 final class DlnaMediaServer {
     private static final String TAG = DlnaMediaServer.class.getSimpleName();
+
+    /** Told where in the video a remuxed stream really began (its first keyframe). */
+    interface StreamStartListener {
+        /** Any thread. Only fired for the current source: a superseded stream stays silent. */
+        void onStreamStart(long mediaMs);
+    }
 
     /** Keep in sync with CastProxyServer.DEFAULT_USER_AGENT: the URLs are tied to the fetching identity. */
     private static final String USER_AGENT =
@@ -83,6 +91,7 @@ final class DlnaMediaServer {
     @Nullable private volatile String mAudioSource;
     private volatile long mStartMs;
     private volatile String mMimeType = "video/mp4";
+    @Nullable private volatile StreamStartListener mStartListener;
 
     /** Binds a random free port on all interfaces and starts accepting. */
     synchronized void start() throws IOException {
@@ -121,6 +130,11 @@ final class DlnaMediaServer {
         mAudioSource = null;
     }
 
+    /** Listener for the real start of each remuxed stream (see {@link StreamStartListener}). */
+    void setStreamStartListener(@Nullable StreamStartListener listener) {
+        mStartListener = listener;
+    }
+
     /** MP4 mode: relay this single muxed progressive MP4. */
     void setSource(String upstreamUrl, String mimeType) {
         mMimeType = mimeType;
@@ -132,14 +146,19 @@ final class DlnaMediaServer {
         runSelfTest();
     }
 
-    /** Remux mode: join these two YouTube tracks into one MPEG-TS stream; start near {@code startMs}. */
+    /**
+     * Remux mode: join these two YouTube tracks into one MPEG-TS stream; start near {@code startMs}.
+     * Every call is a new source (a new URL from {@link #getMediaUrl}) and cancels the stream the
+     * previous call set up.
+     */
     void setMuxSource(String videoUrl, String audioUrl, long startMs) {
         mMimeType = "video/mpeg";
         mAudioSource = audioUrl;
         mStartMs = Math.max(startMs, 0);
         mSource = videoUrl;
         mSourceVersion.incrementAndGet();
-        DlnaDebug.log("DLNA relay MPEG-TS remux set: video " + hostOf(videoUrl) + ", audio " + hostOf(audioUrl));
+        DlnaDebug.log("DLNA relay MPEG-TS remux set: video " + hostOf(videoUrl) + ", audio " + hostOf(audioUrl)
+                + ", from " + mStartMs + " ms");
     }
 
     /**
@@ -294,8 +313,8 @@ final class DlnaMediaServer {
 
     /**
      * Remux mode: answer with a transport stream of unknown length that ends when the video does (or
-     * when the TV closes the connection). A Range header is ignored on purpose: the stream is not
-     * seekable, so every request starts at the beginning (or at the resume point).
+     * when the TV closes the connection, or a newer source replaces this one). A Range header is
+     * ignored on purpose: the stream is not seekable, so every request starts at the resume point.
      */
     private void serveTs(OutputStream out, String videoUrl, String audioUrl, long startMs, boolean headOnly)
             throws IOException {
@@ -309,11 +328,26 @@ final class DlnaMediaServer {
             DlnaDebug.log("DLNA relay: HEAD answered for the MPEG-TS stream");
             return;
         }
+        final int version = mSourceVersion.get();
+        DlnaTsMuxer.Callbacks callbacks = new DlnaTsMuxer.Callbacks() {
+            @Override
+            public void onStreamStart(long mediaMs) {
+                StreamStartListener listener = mStartListener;
+                if (listener != null && version == mSourceVersion.get()) {
+                    listener.onStreamStart(mediaMs);
+                }
+            }
+
+            @Override
+            public boolean isCancelled() {
+                return mStopped || version != mSourceVersion.get();
+            }
+        };
         DlnaDebug.log("DLNA relay: remuxing to MPEG-TS for the TV");
         BufferedOutputStream buffered = new BufferedOutputStream(out, COPY_BUFFER_BYTES);
         try {
             new DlnaTsMuxer(OkHttpManager.instance().getStreamingClient(), USER_AGENT,
-                    videoUrl, audioUrl, startMs).run(buffered);
+                    videoUrl, audioUrl, startMs, callbacks).run(buffered);
             buffered.flush();
             DlnaDebug.log("DLNA relay: MPEG-TS stream finished");
         } catch (IOException e) {
