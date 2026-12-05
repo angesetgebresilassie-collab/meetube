@@ -7,6 +7,7 @@ import com.liskovsoft.sharedutils.okhttp.OkHttpManager;
 import com.newtube.mobile.casting.proxy.CastProxyServer;
 import com.newtube.mobile.casting.proxy.SegmentToken;
 
+import java.io.BufferedOutputStream;
 import java.io.Closeable;
 import java.io.IOException;
 import java.io.InputStream;
@@ -29,33 +30,28 @@ import okhttp3.Request;
 import okhttp3.Response;
 
 /**
- * Phone-side relay for ONE progressive MP4 (DLNA route). A DLNA renderer cannot fetch googlevideo
- * itself (IP-bound URLs, player identity, expiry), so it is given a LAN URL on this server instead
- * and the phone relays the bytes through the app's own network path. No transcoding.
+ * Phone-side relay for ONE video (DLNA route). A DLNA renderer cannot fetch googlevideo itself
+ * (IP-bound URLs, player identity, expiry), so it is given a LAN URL on this server instead and the
+ * phone serves the bytes. Two modes, set by the last source call:
  *
- * <p>Single slot, like {@code CastProxyServer}'s manifest: {@link #setSource} swaps the upstream URL
- * for the next video. Because there is exactly one video, the request path is NOT matched: whatever
- * path a renderer asks for (some rewrite, re-encode or probe other paths) gets the current video.
- * The inbound {@code Range} header passes through to upstream UNCHANGED and is never copied into
- * the query string (the GOOGLEVIDEO_RANGE_QUERY post-mortem in HANDOFF.md). Responses carry the DLNA
- * streaming headers many TVs insist on.</p>
+ * <ul>
+ *   <li>{@link #setSource}: a single muxed progressive MP4, relayed byte for byte. HEAD is answered
+ *       from a 1-byte ranged GET (googlevideo does not reliably accept HEAD).</li>
+ *   <li>{@link #setMuxSource}: separate YouTube video + audio tracks, remuxed on the fly into one
+ *       MPEG transport stream by {@link DlnaTsMuxer} (YouTube no longer offers a muxed MP4). No length,
+ *       no seeking.</li>
+ * </ul>
  *
- * <p>HEAD is answered WITHOUT a HEAD upstream: googlevideo does not reliably support HEAD, and a
- * renderer that probes with HEAD first (most do) would give up on the refusal. The relay asks
- * upstream for {@code Range: bytes=0-0} instead and answers {@code 200} with the full
- * {@code Content-Length} taken from the {@code Content-Range} total.</p>
+ * <p>Single slot, like {@code CastProxyServer}'s manifest. Because there is exactly one video, the
+ * request path is NOT matched: whatever path a renderer asks for gets the current video. The inbound
+ * {@code Range} header passes through to upstream UNCHANGED in MP4 mode and is never copied into the
+ * query string (the GOOGLEVIDEO_RANGE_QUERY post-mortem in HANDOFF.md).</p>
  *
  * <p>Debug page: {@code GET /log} always returns the DLNA debug trail as plain text, and any request
- * made while NO video is set (a browser pointed at the relay, say) gets a 404 whose body is that same
- * trail, so the reason no video was set is readable right there.</p>
+ * made while NO video is set gets a 404 whose body is that same trail.</p>
  *
  * <p>Unauthenticated on the LAN by design (a renderer cannot present credentials). It only ever
- * relays the one URL that {@link #setSource} was given, and that URL must be a YouTube host.</p>
- *
- * <p>Requests and upstream results are reported through {@link DlnaDebug}. Every {@link #setSource}
- * also runs a self-test: the phone requests the first two bytes of its own LAN URL over a raw socket
- * and logs the status line, so "is the relay actually serving the video?" is answered independently
- * of the TV.</p>
+ * relays URLs it was given, and they must be YouTube hosts.</p>
  */
 final class DlnaMediaServer {
     private static final String TAG = DlnaMediaServer.class.getSimpleName();
@@ -66,6 +62,10 @@ final class DlnaMediaServer {
     private static final String DLNA_HEADERS =
             "transferMode.dlna.org: Streaming\r\n"
                     + "contentFeatures.dlna.org: DLNA.ORG_OP=01;DLNA.ORG_CI=0;DLNA.ORG_FLAGS=01700000000000000000000000000000\r\n";
+    /** A live-style stream: no byte seeking, not time seekable. */
+    private static final String DLNA_HEADERS_TS =
+            "transferMode.dlna.org: Streaming\r\n"
+                    + "contentFeatures.dlna.org: DLNA.ORG_OP=00;DLNA.ORG_CI=0;DLNA.ORG_FLAGS=01700000000000000000000000000000\r\n";
     private static final int POOL_SIZE = 4;
     private static final int SOCKET_TIMEOUT_MS = 30_000;
     private static final int COPY_BUFFER_BYTES = 64 * 1024;
@@ -79,6 +79,9 @@ final class DlnaMediaServer {
     private volatile ExecutorService mPool;
     private volatile boolean mStopped;
     @Nullable private volatile String mSource;
+    /** Non-null in remux mode: the audio track that goes with {@link #mSource} (the video track). */
+    @Nullable private volatile String mAudioSource;
+    private volatile long mStartMs;
     private volatile String mMimeType = "video/mp4";
 
     /** Binds a random free port on all interfaces and starts accepting. */
@@ -115,15 +118,28 @@ final class DlnaMediaServer {
         }
         mOpenSockets.clear();
         mSource = null;
+        mAudioSource = null;
     }
 
-    /** Point the relay at the next video. A non-YouTube host is simply never served. */
+    /** MP4 mode: relay this single muxed progressive MP4. */
     void setSource(String upstreamUrl, String mimeType) {
         mMimeType = mimeType;
+        mAudioSource = null;
+        mStartMs = 0;
         mSource = upstreamUrl;
         mSourceVersion.incrementAndGet();
         DlnaDebug.log("DLNA relay source set: " + hostOf(upstreamUrl) + " (" + mimeType + ")");
         runSelfTest();
+    }
+
+    /** Remux mode: join these two YouTube tracks into one MPEG-TS stream; start near {@code startMs}. */
+    void setMuxSource(String videoUrl, String audioUrl, long startMs) {
+        mMimeType = "video/mpeg";
+        mAudioSource = audioUrl;
+        mStartMs = Math.max(startMs, 0);
+        mSource = videoUrl;
+        mSourceVersion.incrementAndGet();
+        DlnaDebug.log("DLNA relay MPEG-TS remux set: video " + hostOf(videoUrl) + ", audio " + hostOf(audioUrl));
     }
 
     /**
@@ -137,13 +153,13 @@ final class DlnaMediaServer {
         if (server == null || ip == null) {
             return null;
         }
-        return "http://" + ip + ":" + server.getLocalPort() + "/v" + mSourceVersion.get() + ".mp4";
+        String extension = mAudioSource != null ? ".ts" : ".mp4";
+        return "http://" + ip + ":" + server.getLocalPort() + "/v" + mSourceVersion.get() + extension;
     }
 
     /**
-     * Ask our own relay for the first two bytes over a raw socket (so Android's cleartext policy and
-     * HTTP client behavior cannot interfere) and log the status line. Tells apart "the relay serves
-     * the video" from "the TV never gets it".
+     * MP4 mode only: ask our own relay for the first two bytes over a raw socket and log the status
+     * line, so "is the relay serving the video?" is answered independently of the TV.
      */
     private void runSelfTest() {
         ServerSocket server = mServerSocket;
@@ -240,14 +256,24 @@ final class DlnaMediaServer {
                         + "The log below shows why the app never handed it a video.\n\n" + DlnaDebug.dump());
                 return;
             }
-            if (!path.startsWith("/v") || !path.endsWith(".mp4")) {
-                // One video per relay, so any path gets it; just note that the TV asked for another.
-                DlnaDebug.log("DLNA relay: unexpected path " + path + ", serving the current video");
-            }
             if (!SegmentToken.isAllowedUpstream(source)) {
                 DlnaDebug.log("DLNA relay: 403 upstream host not allowed: " + hostOf(source));
                 simple(out, 403, "upstream host not allowed");
                 return;
+            }
+            String audio = mAudioSource;
+            if (audio != null) {
+                if (!SegmentToken.isAllowedUpstream(audio)) {
+                    DlnaDebug.log("DLNA relay: 403 upstream audio host not allowed: " + hostOf(audio));
+                    simple(out, 403, "upstream host not allowed");
+                    return;
+                }
+                serveTs(out, source, audio, mStartMs, method.equals("HEAD"));
+                return;
+            }
+            if (!path.startsWith("/v") || !path.endsWith(".mp4")) {
+                // One video per relay, so any path gets it; just note that the TV asked for another.
+                DlnaDebug.log("DLNA relay: unexpected path " + path + ", serving the current video");
             }
             if (method.equals("HEAD")) {
                 relayHead(out, source);
@@ -263,6 +289,38 @@ final class DlnaMediaServer {
         } finally {
             mOpenSockets.remove(socket);
             closeQuietly(socket);
+        }
+    }
+
+    /**
+     * Remux mode: answer with a transport stream of unknown length that ends when the video does (or
+     * when the TV closes the connection). A Range header is ignored on purpose: the stream is not
+     * seekable, so every request starts at the beginning (or at the resume point).
+     */
+    private void serveTs(OutputStream out, String videoUrl, String audioUrl, long startMs, boolean headOnly)
+            throws IOException {
+        String head = "HTTP/1.1 200 OK\r\n"
+                + "Content-Type: video/mpeg\r\n"
+                + DLNA_HEADERS_TS
+                + "Connection: close\r\n\r\n";
+        out.write(head.getBytes(StandardCharsets.ISO_8859_1));
+        out.flush();
+        if (headOnly) {
+            DlnaDebug.log("DLNA relay: HEAD answered for the MPEG-TS stream");
+            return;
+        }
+        DlnaDebug.log("DLNA relay: remuxing to MPEG-TS for the TV");
+        BufferedOutputStream buffered = new BufferedOutputStream(out, COPY_BUFFER_BYTES);
+        try {
+            new DlnaTsMuxer(OkHttpManager.instance().getStreamingClient(), USER_AGENT,
+                    videoUrl, audioUrl, startMs).run(buffered);
+            buffered.flush();
+            DlnaDebug.log("DLNA relay: MPEG-TS stream finished");
+        } catch (IOException e) {
+            DlnaDebug.log("DLNA relay: MPEG-TS stream stopped: " + e.getMessage());
+        } catch (RuntimeException e) {
+            Log.e(TAG, "TS remux crashed: " + e);
+            DlnaDebug.log("DLNA relay: MPEG-TS remux CRASHED: " + e);
         }
     }
 
