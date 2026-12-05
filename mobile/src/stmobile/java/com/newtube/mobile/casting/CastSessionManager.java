@@ -30,6 +30,7 @@ import java.io.InputStream;
 import java.util.List;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.TreeSet;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.TimeUnit;
 
@@ -68,6 +69,11 @@ import io.reactivex.rxjava3.schedulers.Schedulers;
  *
  * <p>The DLNA route reports its route choice, session end reasons and the whole load pipeline
  * (stream formats offered, the one picked, every failure) through {@link DlnaDebug}.</p>
+ *
+ * <p>DLNA quality and seeking: the quality ceiling set through {@link #setDirectQualityHeight} (the same
+ * call the Direct-cast picker makes) re-picks the video track and restarts the stream where the TV
+ * is; {@link #getCastQualityHeights} lists what the video offers. A seek on an MP4 is a UPnP Seek; on
+ * the MPEG-TS remux (which the TV cannot seek) it is a new stream started at the wanted position.</p>
  */
 public class CastSessionManager {
 
@@ -430,16 +436,47 @@ public class CastSessionManager {
         return mState == RemoteControlService.STATE_PLAYING;
     }
 
-    /** True when the phone is feeding the Default Media Receiver through the local proxy. */
+    /**
+     * True when the phone itself feeds the receiver (Cast v2 Default Media Receiver through the
+     * local proxy, or a DLNA renderer through the local relay): the routes that have a phone-side
+     * quality ceiling ({@link #getDirectQualityHeight} / {@link #setDirectQualityHeight}).
+     */
     public boolean isDirectRoute() {
-        return mTarget != null && mTarget.getRoute() == CastTarget.Route.CAST_V2;
+        return mTarget != null && (mTarget.getRoute() == CastTarget.Route.CAST_V2
+                || mTarget.getRoute() == CastTarget.Route.DLNA);
     }
 
-    /** Selected Direct-cast quality ceiling; {@code 0} means Auto (universal 1080p cap). */
+    /** True when the session is a DLNA / UPnP renderer fed by the on-phone relay. */
+    public boolean isDlnaRoute() {
+        return mTarget != null && mTarget.getRoute() == CastTarget.Route.DLNA;
+    }
+
+    /** Selected Direct-cast / DLNA quality ceiling; {@code 0} means Auto (1080p Direct, 720p DLNA). */
     public int getDirectQualityHeight() {
         Connection connection = mConnection;
-        return connection instanceof CastV2Connection
-                ? ((CastV2Connection) connection).getVideoHeightCap() : 0;
+        if (connection instanceof CastV2Connection) {
+            return ((CastV2Connection) connection).getVideoHeightCap();
+        }
+        if (connection instanceof DlnaConnection) {
+            return ((DlnaConnection) connection).getHeightCap();
+        }
+        return 0;
+    }
+
+    /**
+     * Resolutions (px tall, tallest first) the current DLNA video can be cast at, from the answer
+     * YouTube gave for it. Empty when this is not a DLNA session or nothing is loaded yet.
+     */
+    public List<Integer> getCastQualityHeights() {
+        Connection connection = mConnection;
+        return connection instanceof DlnaConnection
+                ? ((DlnaConnection) connection).getAvailableHeights() : Collections.<Integer>emptyList();
+    }
+
+    /** Height of the video the TV is playing on DLNA (what Auto resolved to), or 0 when unknown. */
+    public int getCastPlayingHeight() {
+        Connection connection = mConnection;
+        return connection instanceof DlnaConnection ? ((DlnaConnection) connection).getPlayingHeight() : 0;
     }
 
     // ---------------------------------------------------------------------------------
@@ -501,18 +538,31 @@ public class CastSessionManager {
     }
 
     /**
-     * Change Direct-cast quality without reconnecting. The proxy rebuilds its DASH manifest with
-     * only compatible rungs at or below the requested height, then resumes at the TV's current
-     * position. {@code 0} restores Auto (up to 1080p).
+     * Change the phone-fed quality ceiling without reconnecting, then resume at the TV's current
+     * position. {@code 0} restores Auto.
+     *
+     * <p>Direct cast: the proxy rebuilds its DASH manifest with only compatible rungs at or below
+     * the requested height (Auto = up to 1080p). DLNA: the video track is re-picked at or below
+     * the height (the closest one when the video has no exact match; Auto = 720p, what a satellite
+     * receiver decodes comfortably) and the stream restarts from the current position.</p>
      */
     public boolean setDirectQualityHeight(int height) {
         Connection connection = mConnection;
-        if (!(connection instanceof CastV2Connection) || !mConnected || TextUtils.isEmpty(mVideoId)) {
+        if (!mConnected || TextUtils.isEmpty(mVideoId)) {
             return false;
         }
-        ((CastV2Connection) connection).setVideoHeightCap(height);
-        connection.loadVideo(mVideoId, Math.max(getPositionMs(), 0));
-        return true;
+        if (connection instanceof CastV2Connection) {
+            ((CastV2Connection) connection).setVideoHeightCap(height);
+            connection.loadVideo(mVideoId, Math.max(getPositionMs(), 0));
+            return true;
+        }
+        if (connection instanceof DlnaConnection) {
+            DlnaConnection dlna = (DlnaConnection) connection;
+            dlna.setHeightCap(height);
+            dlna.reloadForQuality(Math.max(getPositionMs(), 0));
+            return true;
+        }
+        return false;
     }
 
     /** Select/disable receiver-side captions on a YouTube or SmartTube Lounge session. */
@@ -1351,7 +1401,9 @@ public class CastSessionManager {
     /**
      * What the io-thread prepare step hands the main thread. With {@link #mAudioUrl} null this is one
      * muxed MP4 ({@link #mUrl}); otherwise {@link #mUrl} is the video track and {@link #mAudioUrl} the
-     * audio track, to be remuxed into an MPEG transport stream.
+     * audio track, to be remuxed into an MPEG transport stream. {@link #mHeight} is the picked
+     * video's height, {@link #mDurationMs} the video's length (-1 when unknown) and
+     * {@link #mFormatInfo} the YouTube answer, kept so a quality change need not ask again.
      */
     private static final class PreparedDlnaLoad {
         final String mUrl;
@@ -1360,17 +1412,26 @@ public class CastSessionManager {
         final String mTitle;
         @Nullable
         final String mAudioUrl;
+        final int mHeight;
+        final long mDurationMs;
+        final MediaItemFormatInfo mFormatInfo;
 
-        PreparedDlnaLoad(String url, String mimeType, @Nullable String title, @Nullable String audioUrl) {
+        PreparedDlnaLoad(String url, String mimeType, @Nullable String title, @Nullable String audioUrl,
+                int height, long durationMs, MediaItemFormatInfo formatInfo) {
             mUrl = url;
             mMimeType = mimeType;
             mTitle = title;
             mAudioUrl = audioUrl;
+            mHeight = height;
+            mDurationMs = durationMs;
+            mFormatInfo = formatInfo;
         }
     }
 
-    /** Tallest adaptive video the TS remux picks: what a satellite receiver decodes comfortably. */
+    /** Tallest adaptive video the TS remux picks on Auto: what a satellite receiver decodes comfortably. */
     private static final int REMUX_MAX_VIDEO_HEIGHT = 720;
+    /** Tallest height the quality picker may ask the remux for. */
+    private static final int REMUX_MAX_SELECTABLE_HEIGHT = 1080;
 
     /** Height of a progressive format, falling back to the classic itag table when the answer omits it. */
     static int progressiveHeight(int reportedHeight, @Nullable String itag) {
@@ -1422,16 +1483,29 @@ public class CastSessionManager {
     }
 
     /**
-     * The adaptive H.264 video track for the TS remux: the tallest {@code video/mp4} avc1 format with a
-     * URL at or below {@link #REMUX_MAX_VIDEO_HEIGHT}. Null when there is none.
+     * The adaptive H.264 video track for the TS remux on Auto: the tallest {@code video/mp4} avc1
+     * format with a URL at or below {@link #REMUX_MAX_VIDEO_HEIGHT}. Null when there is none.
      */
     @Nullable
     static MediaFormat pickAdaptiveVideo(@Nullable List<MediaFormat> formats) {
+        return pickAdaptiveVideo(formats, REMUX_MAX_VIDEO_HEIGHT);
+    }
+
+    /**
+     * The adaptive H.264 video track for the TS remux under a chosen ceiling: the tallest
+     * {@code video/mp4} avc1 format with a URL at or below {@code maxHeight}; at equal height the one
+     * with the lower frame rate (a 30 fps stream is far kinder to a set-top decoder than 60). When
+     * nothing is at or below the ceiling, the shortest one on offer. Null when there is no avc1 video.
+     */
+    @Nullable
+    static MediaFormat pickAdaptiveVideo(@Nullable List<MediaFormat> formats, int maxHeight) {
         if (formats == null) {
             return null;
         }
         MediaFormat best = null;
         int bestHeight = -1;
+        MediaFormat smallest = null;
+        int smallestHeight = Integer.MAX_VALUE;
         for (MediaFormat format : formats) {
             String mime = format.getMimeType();
             if (TextUtils.isEmpty(format.getUrl()) || mime == null || !mime.startsWith("video/mp4")
@@ -1439,15 +1513,56 @@ public class CastSessionManager {
                 continue;
             }
             int height = format.getHeight();
-            if (height <= 0 || height > REMUX_MAX_VIDEO_HEIGHT) {
+            if (height <= 0) {
                 continue;
             }
-            if (height > bestHeight) {
+            if (height < smallestHeight || (height == smallestHeight && fpsOf(format) < fpsOf(smallest))) {
+                smallest = format;
+                smallestHeight = height;
+            }
+            if (height > maxHeight) {
+                continue;
+            }
+            if (height > bestHeight || (height == bestHeight && fpsOf(format) < fpsOf(best))) {
                 best = format;
                 bestHeight = height;
             }
         }
-        return best;
+        return best != null ? best : smallest;
+    }
+
+    private static int fpsOf(@Nullable MediaFormat format) {
+        if (format == null) {
+            return Integer.MAX_VALUE;
+        }
+        try {
+            String fps = format.getFps();
+            if (!TextUtils.isEmpty(fps)) {
+                return (int) Math.round(Double.parseDouble(fps.trim()));
+            }
+        } catch (NumberFormatException e) {
+            // unknown frame rate: treat it as ordinary
+        }
+        return 30;
+    }
+
+    /** Distinct heights of the adaptive avc1 video tracks the picker may offer, tallest first. */
+    static List<Integer> adaptiveHeights(@Nullable List<MediaFormat> formats) {
+        TreeSet<Integer> heights = new TreeSet<>(Collections.<Integer>reverseOrder());
+        if (formats != null) {
+            for (MediaFormat format : formats) {
+                String mime = format.getMimeType();
+                if (TextUtils.isEmpty(format.getUrl()) || mime == null || !mime.startsWith("video/mp4")
+                        || !mime.contains("avc1")) {
+                    continue;
+                }
+                int height = format.getHeight();
+                if (height > 0 && height <= REMUX_MAX_SELECTABLE_HEIGHT) {
+                    heights.add(height);
+                }
+            }
+        }
+        return new ArrayList<>(heights);
     }
 
     /** The adaptive AAC audio track for the TS remux: itag 140 when offered, else the first {@code audio/mp4}. */
@@ -1472,6 +1587,19 @@ public class CastSessionManager {
         return first;
     }
 
+    /** The answer's length in ms from its seconds string; -1 when missing or malformed. */
+    static long parseLengthMs(@Nullable String seconds) {
+        if (TextUtils.isEmpty(seconds)) {
+            return -1;
+        }
+        try {
+            long ms = Math.round(Double.parseDouble(seconds.trim()) * 1000);
+            return ms > 0 ? ms : -1;
+        } catch (NumberFormatException e) {
+            return -1;
+        }
+    }
+
     /** One line per offered URL format (itag, mime, height, has url) for the on-screen debug log. */
     private static String describeFormats(@Nullable List<MediaFormat> formats) {
         if (formats == null) {
@@ -1494,6 +1622,12 @@ public class CastSessionManager {
     private class DlnaConnection implements Connection, DlnaSession.Listener {
         /** Playback state reported before this long after a load is the renderer still starting up. */
         private static final long LOAD_SETTLE_MS = 10_000;
+        /** A burst of seek-bar releases becomes one restart of the stream. */
+        private static final long SEEK_DEBOUNCE_MS = 400;
+        /** After a restart the TV still reports the old clock for a moment: keep our own position. */
+        private static final long POSITION_SETTLE_MS = 2_500;
+        /** googlevideo URLs last about six hours; re-ask YouTube well before that. */
+        private static final long FORMAT_MAX_AGE_MS = 3L * 60 * 60 * 1000;
 
         private final CastTarget mDlnaTarget;
         private final DlnaMediaServer mServer = new DlnaMediaServer();
@@ -1511,8 +1645,41 @@ public class CastSessionManager {
         /** Main-thread confined: elapsedRealtime of the last loadVideo(). */
         private long mLoadStartedMs;
 
+        // ---- quality / seeking state (main thread, except the cap which prepareLoad reads on io) ----
+        /** User's quality ceiling; 0 = Auto (720p on the remux). */
+        private volatile int mHeightCap;
+        /** The YouTube answer for the current video, kept for quality changes. */
+        @Nullable
+        private MediaItemFormatInfo mFormatInfo;
+        @Nullable
+        private String mFormatInfoVideoId;
+        private long mFormatInfoAtMs;
+        /** Height of the video track the TV is playing, 0 when unknown. */
+        private int mPlayingHeight;
+        /** True while the TV plays the MPEG-TS remux: no length, no seeking on the TV's side. */
+        private boolean mTsMode;
+        @Nullable
+        private String mMuxVideoUrl;
+        @Nullable
+        private String mMuxAudioUrl;
+        @Nullable
+        private String mMuxTitle;
+        /** Length of the video in ms (the TS has none of its own); -1 when unknown. */
+        private long mSourceDurationMs = -1;
+        /** Where in the video the current TS stream began: the TV's clock counts from there. */
+        private long mStreamOffsetMs;
+        /** Until then the TV's reported position is stale (old stream) and is not used. */
+        private long mIgnorePositionUntilMs;
+        private long mPendingSeekMs = -1;
+        private final Runnable mSeekRunnable = this::applyPendingSeek;
+
         DlnaConnection(CastTarget target) {
             mDlnaTarget = target;
+            mServer.setStreamStartListener(mediaMs -> mMainHandler.post(() -> {
+                if (isCurrent(DlnaConnection.this) && mTsMode) {
+                    mStreamOffsetMs = mediaMs; // the real first keyframe, at or just before what we asked for
+                }
+            }));
         }
 
         @Override
@@ -1566,6 +1733,7 @@ public class CastSessionManager {
         @Override
         public void destroy() {
             mDestroyed = true;
+            mMainHandler.removeCallbacks(mSeekRunnable);
             if (mLoadAction != null && !mLoadAction.isDisposed()) {
                 mLoadAction.dispose();
             }
@@ -1615,12 +1783,21 @@ public class CastSessionManager {
                 if ("PLAYING".equals(playerState)) {
                     mFallbackArmed = false; // playback proven: a later failure is a real error
                 }
-                mState = mapCastV2PlayerState(playerState);
-                if (durationMs > 0) {
-                    mDurationMs = durationMs;
+                long position = positionMs;
+                long duration = durationMs;
+                if (mTsMode) {
+                    // The TV's clock counts from where the stream began and the stream has no
+                    // length: show video time, and the length YouTube gave.
+                    duration = mSourceDurationMs;
+                    position = positionMs >= 0 && SystemClock.elapsedRealtime() >= mIgnorePositionUntilMs
+                            ? mStreamOffsetMs + positionMs : -1;
                 }
-                if (positionMs >= 0) {
-                    mPositionMs = positionMs;
+                mState = mapCastV2PlayerState(playerState);
+                if (duration > 0) {
+                    mDurationMs = duration;
+                }
+                if (position >= 0) {
+                    mPositionMs = position;
                     mPositionTimestamp = SystemClock.elapsedRealtime();
                 }
                 notifyState();
@@ -1661,14 +1838,27 @@ public class CastSessionManager {
 
         @Override
         public void loadVideo(String videoId, long positionMs) {
-            DlnaDebug.log("DLNA: resolving YouTube streams for " + videoId);
+            startLoad(videoId, positionMs, null);
+        }
+
+        /**
+         * Resolve (or, with {@code cached}, re-use) YouTube's answer, pick the streams for the current
+         * quality ceiling and hand the TV the result, starting at {@code positionMs}.
+         */
+        private void startLoad(String videoId, long positionMs, @Nullable MediaItemFormatInfo cached) {
+            DlnaDebug.log("DLNA: " + (cached != null ? "re-picking the streams for " : "resolving YouTube streams for ")
+                    + videoId + " (quality cap " + (mHeightCap > 0 ? mHeightCap + "p" : "Auto") + ")");
+            mMainHandler.removeCallbacks(mSeekRunnable);
+            mPendingSeekMs = -1;
             if (mLoadAction != null && !mLoadAction.isDisposed()) {
                 mLoadAction.dispose();
             }
             mLoadVideoId = videoId;
             mLoadStartedMs = SystemClock.elapsedRealtime();
-            mLoadAction = YouTubeServiceManager.instance().getMediaItemService()
-                    .getFormatInfoObserve(videoId)
+            Observable<MediaItemFormatInfo> formatSource = cached != null
+                    ? Observable.just(cached)
+                    : YouTubeServiceManager.instance().getMediaItemService().getFormatInfoObserve(videoId);
+            mLoadAction = formatSource
                     .subscribeOn(Schedulers.io())
                     .map(this::prepareLoad)
                     .observeOn(AndroidSchedulers.mainThread())
@@ -1680,10 +1870,26 @@ public class CastSessionManager {
                         synchronized (mSessionLock) {
                             session = mSession;
                         }
+                        mFormatInfo = prepared.mFormatInfo;
+                        mFormatInfoVideoId = videoId;
+                        if (cached == null) {
+                            mFormatInfoAtMs = SystemClock.elapsedRealtime();
+                        }
+                        mPlayingHeight = prepared.mHeight;
+                        mSourceDurationMs = prepared.mDurationMs;
                         // Swap the relay's source on MAIN after the staleness check (single-slot rule).
                         if (prepared.mAudioUrl != null) {
+                            mTsMode = true;
+                            mMuxVideoUrl = prepared.mUrl;
+                            mMuxAudioUrl = prepared.mAudioUrl;
+                            mMuxTitle = prepared.mTitle;
+                            mStreamOffsetMs = Math.max(positionMs, 0);
+                            mIgnorePositionUntilMs = SystemClock.elapsedRealtime() + POSITION_SETTLE_MS;
                             mServer.setMuxSource(prepared.mUrl, prepared.mAudioUrl, Math.max(positionMs, 0));
                         } else {
+                            mTsMode = false;
+                            mMuxVideoUrl = null;
+                            mMuxAudioUrl = null;
                             mServer.setSource(prepared.mUrl, prepared.mMimeType);
                         }
                         String mediaUrl = mServer.getMediaUrl();
@@ -1716,28 +1922,41 @@ public class CastSessionManager {
                 throw new DirectCastRefusedException(
                         mContext.getString(R.string.mobile_cast_direct_live_unsupported));
             }
-            MediaFormat format = pickProgressiveFormat(formats);
-            if (format != null) {
-                DlnaDebug.log("DLNA: picked muxed itag " + format.getITag() + " " + format.getMimeType()
-                        + " " + format.getHeight() + "p");
-                String mime = format.getMimeType();
+            int cap = mHeightCap;
+            long durationMs = parseLengthMs(formatInfo.getLengthSeconds());
+            MediaFormat progressive = pickProgressiveFormat(formats);
+            int progressiveH = progressive == null
+                    ? 0 : progressiveHeight(progressive.getHeight(), progressive.getITag());
+            List<MediaFormat> adaptive = formatInfo.getAdaptiveFormats();
+            MediaFormat video = pickAdaptiveVideo(adaptive, cap > 0 ? cap : REMUX_MAX_VIDEO_HEIGHT);
+            MediaFormat audio = pickAdaptiveAudio(adaptive);
+            boolean remuxPossible = video != null && audio != null;
+            // A muxed MP4 plays natively (the TV seeks it); it wins on Auto, and under a ceiling
+            // whenever it fits and the remux would not give a taller picture.
+            boolean progressiveFits = progressive != null && (cap == 0 || progressiveH <= cap);
+            boolean useProgressive = progressiveFits
+                    ? (cap == 0 || !remuxPossible || progressiveH >= video.getHeight())
+                    : (progressive != null && !remuxPossible);
+            if (useProgressive) {
+                DlnaDebug.log("DLNA: picked muxed itag " + progressive.getITag() + " " + progressive.getMimeType()
+                        + " " + progressive.getHeight() + "p");
+                String mime = progressive.getMimeType();
                 int semicolon = mime.indexOf(';');
                 String mimeType = (semicolon > 0 ? mime.substring(0, semicolon) : mime).trim();
-                return new PreparedDlnaLoad(format.getUrl(), mimeType, formatInfo.getTitle(), null);
+                return new PreparedDlnaLoad(progressive.getUrl(), mimeType, formatInfo.getTitle(), null,
+                        progressiveH, durationMs, formatInfo);
             }
-            // YouTube offers no single muxed MP4: remux the separate H.264 and AAC tracks into one TS.
-            List<MediaFormat> adaptive = formatInfo.getAdaptiveFormats();
-            DlnaDebug.log("DLNA: no muxed MP4, trying to remux. Adaptive " + describeFormats(adaptive));
-            MediaFormat video = pickAdaptiveVideo(adaptive);
-            MediaFormat audio = pickAdaptiveAudio(adaptive);
-            if (video == null || audio == null) {
+            // YouTube offers no single muxed MP4 (or not at this quality): remux the separate H.264 and AAC tracks into one TS.
+            DlnaDebug.log("DLNA: no usable muxed MP4, trying to remux. Adaptive " + describeFormats(adaptive));
+            if (!remuxPossible) {
                 DlnaDebug.log("DLNA: no usable H.264 video + AAC audio pair (video=" + (video != null)
                         + ", audio=" + (audio != null) + ")");
                 throw new DirectCastRefusedException(mContext.getString(R.string.mobile_cast_dlna_no_stream));
             }
             DlnaDebug.log("DLNA: remuxing video itag " + video.getITag() + " " + video.getHeight()
                     + "p + audio itag " + audio.getITag() + " into MPEG-TS");
-            return new PreparedDlnaLoad(video.getUrl(), "video/mpeg", formatInfo.getTitle(), audio.getUrl());
+            return new PreparedDlnaLoad(video.getUrl(), "video/mpeg", formatInfo.getTitle(), audio.getUrl(),
+                    video.getHeight(), durationMs, formatInfo);
         }
 
         /** Same contract as the Cast v2 route: idle state first, then fallback or toast. */
@@ -1748,6 +1967,102 @@ public class CastSessionManager {
             if (!maybeStartFallbackForLoad(reason)) {
                 MessageHelpers.showMessage(mContext, reason);
             }
+        }
+
+        // ---- Quality ----
+
+        int getHeightCap() {
+            return mHeightCap;
+        }
+
+        void setHeightCap(int height) {
+            mHeightCap = height > 0 ? Math.min(height, REMUX_MAX_SELECTABLE_HEIGHT) : 0;
+        }
+
+        int getPlayingHeight() {
+            return mPlayingHeight;
+        }
+
+        /** Heights this video can be cast at (remux tracks plus a muxed MP4's), tallest first. */
+        List<Integer> getAvailableHeights() {
+            MediaItemFormatInfo info = mFormatInfo;
+            if (info == null) {
+                return Collections.emptyList();
+            }
+            TreeSet<Integer> heights = new TreeSet<>(Collections.<Integer>reverseOrder());
+            heights.addAll(adaptiveHeights(info.getAdaptiveFormats()));
+            MediaFormat progressive = pickProgressiveFormat(info.getUrlFormats());
+            if (progressive != null) {
+                int height = progressiveHeight(progressive.getHeight(), progressive.getITag());
+                if (height > 0) {
+                    heights.add(height);
+                }
+            }
+            return new ArrayList<>(heights);
+        }
+
+        /** Restart the current video at {@code positionMs} under the (just changed) quality ceiling. */
+        void reloadForQuality(long positionMs) {
+            String videoId = mLoadVideoId;
+            if (videoId == null) {
+                return;
+            }
+            MediaItemFormatInfo cached = mFormatInfo;
+            boolean fresh = cached != null && videoId.equals(mFormatInfoVideoId)
+                    && SystemClock.elapsedRealtime() - mFormatInfoAtMs < FORMAT_MAX_AGE_MS;
+            startLoad(videoId, positionMs, fresh ? cached : null);
+        }
+
+        // ---- Seeking on the MPEG-TS remux ----
+
+        /** The TV cannot seek the remux, so (after a short debounce) a seek starts a new stream at the target. */
+        private void scheduleTsSeek(long positionMs) {
+            long target = Math.max(positionMs, 0);
+            if (mSourceDurationMs > 0) {
+                target = Math.min(target, Math.max(mSourceDurationMs - 2_000, 0));
+            }
+            mPendingSeekMs = target;
+            // Keep the optimistic position the manager just set: the TV's old clock is stale from now on.
+            mIgnorePositionUntilMs = SystemClock.elapsedRealtime() + SEEK_DEBOUNCE_MS + POSITION_SETTLE_MS;
+            mMainHandler.removeCallbacks(mSeekRunnable);
+            mMainHandler.postDelayed(mSeekRunnable, SEEK_DEBOUNCE_MS);
+        }
+
+        private void applyPendingSeek() {
+            long target = mPendingSeekMs;
+            mPendingSeekMs = -1;
+            if (target < 0 || !isCurrent(this) || !mTsMode) {
+                return;
+            }
+            reloadMux(target);
+        }
+
+        private void reloadMux(long positionMs) {
+            String videoId = mLoadVideoId;
+            String videoUrl = mMuxVideoUrl;
+            String audioUrl = mMuxAudioUrl;
+            if (videoId == null || videoUrl == null || audioUrl == null) {
+                return;
+            }
+            if (SystemClock.elapsedRealtime() - mFormatInfoAtMs > FORMAT_MAX_AGE_MS) {
+                startLoad(videoId, positionMs, null); // the stream URLs may have expired: ask YouTube again
+                return;
+            }
+            DlnaSession session = currentSession();
+            if (session == null) {
+                return;
+            }
+            mLoadStartedMs = SystemClock.elapsedRealtime();
+            mStreamOffsetMs = positionMs; // corrected when the relay reports the keyframe it began at
+            mIgnorePositionUntilMs = mLoadStartedMs + POSITION_SETTLE_MS;
+            mServer.setMuxSource(videoUrl, audioUrl, positionMs);
+            String mediaUrl = mServer.getMediaUrl();
+            if (mediaUrl == null) {
+                failLoad(mContext.getString(R.string.mobile_cast_direct_no_wifi));
+                return;
+            }
+            DlnaDebug.log("DLNA: seek to " + positionMs + " ms, starting a new stream there");
+            session.load(mediaUrl, "video/mpeg", mMuxTitle, 0);
         }
 
         // ---- Transport (optimistic local updates already applied by the manager wrappers) ----
@@ -1770,6 +2085,10 @@ public class CastSessionManager {
 
         @Override
         public void seekTo(long positionMs) {
+            if (mTsMode) {
+                scheduleTsSeek(positionMs);
+                return;
+            }
             DlnaSession session = currentSession();
             if (session != null) {
                 session.seekTo(positionMs);
