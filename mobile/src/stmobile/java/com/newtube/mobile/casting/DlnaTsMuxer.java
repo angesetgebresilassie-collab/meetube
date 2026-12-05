@@ -21,14 +21,32 @@ import okhttp3.Response;
  *
  * <p>Both tracks are read with chunked {@code Range} requests, parsed fragment by fragment
  * ({@code moof}/{@code mdat}), and their samples are written interleaved by decode time. Timestamps
- * start at one second so no value is negative; the PCR runs 300 ms ahead of the video DTS. PAT/PMT are
- * repeated before every video keyframe. The output has no length and no index, so it cannot be
- * seeked on the TV; a resume position is honoured by dropping whole fragments before it.</p>
+ * are rebased so the stream always starts at one second (no negative values, and the renderer's
+ * clock reads from zero whatever the start point); the PCR runs 300 ms ahead of the video DTS.
+ * PAT/PMT are repeated before every video keyframe. The output has no length and no index, so the
+ * TV cannot seek it: a seek is the phone starting a NEW stream at the wanted position.</p>
+ *
+ * <p>Starting at a position: each track's {@code sidx} index (the box right after {@code moov} in a
+ * YouTube DASH file) says where every fragment sits, so the muxer jumps straight to the fragment
+ * that starts at or before the wanted time instead of downloading everything before it. A file
+ * without a {@code sidx} falls back to reading from the start and dropping what comes before. The
+ * stream begins at the first video keyframe at or after the fragment start; that real start time is
+ * reported through {@link Callbacks#onStreamStart}.</p>
  *
  * <p>One instance serves one HTTP response; {@link #run} blocks until the stream ends, the TV closes
- * the connection (the {@link IOException} from the output) or upstream fails.</p>
+ * the connection (the {@link IOException} from the output), the stream is superseded
+ * ({@link Callbacks#isCancelled}) or upstream fails.</p>
  */
 final class DlnaTsMuxer {
+    /** What the relay wants to know about one stream, and a way to stop a superseded one. */
+    interface Callbacks {
+        /** The first frame is about to be written; {@code mediaMs} is its position in the video. */
+        void onStreamStart(long mediaMs);
+
+        /** True once a newer stream replaced this one: stop downloading. */
+        boolean isCancelled();
+    }
+
     private static final int PID_PMT = 0x1000;
     private static final int PID_VIDEO = 0x100;
     private static final int PID_AUDIO = 0x101;
@@ -41,6 +59,7 @@ final class DlnaTsMuxer {
     private static final int MOOV = fourcc("moov");
     private static final int MOOF = fourcc("moof");
     private static final int MDAT = fourcc("mdat");
+    private static final int SIDX = fourcc("sidx");
     private static final int TRAK = fourcc("trak");
     private static final int TKHD = fourcc("tkhd");
     private static final int MDIA = fourcc("mdia");
@@ -62,14 +81,23 @@ final class DlnaTsMuxer {
     private final String mVideoUrl;
     private final String mAudioUrl;
     private final long mStartMs;
+    @Nullable private final Callbacks mCallbacks;
     private final int[] mContinuity = new int[0x2000];
+    /** DTS (90 kHz, TS_OFFSET included) of the first keyframe written: every timestamp is shifted by it. */
+    private long mBase;
 
     DlnaTsMuxer(OkHttpClient client, String userAgent, String videoUrl, String audioUrl, long startMs) {
+        this(client, userAgent, videoUrl, audioUrl, startMs, null);
+    }
+
+    DlnaTsMuxer(OkHttpClient client, String userAgent, String videoUrl, String audioUrl, long startMs,
+            @Nullable Callbacks callbacks) {
         mClient = client;
         mUserAgent = userAgent;
         mVideoUrl = videoUrl;
         mAudioUrl = audioUrl;
         mStartMs = Math.max(startMs, 0);
+        mCallbacks = callbacks;
     }
 
     // ---------------------------------------------------------------------------------
@@ -81,11 +109,27 @@ final class DlnaTsMuxer {
         Track audio = new Track(false, new RangedStream(mAudioUrl, mClient, mUserAgent));
         readInit(video);
         readInit(audio);
-        DlnaDebug.log("DLNA TS: tracks ready (video " + video.timescale + " Hz, audio " + audio.timescale + " Hz)");
+        DlnaDebug.log("DLNA TS: tracks ready (video " + video.timescale + " Hz, audio " + audio.timescale
+                + " Hz, index video=" + video.hasIndex() + " audio=" + audio.hasIndex() + ")");
+
+        if (mStartMs > 0) {
+            long target = mStartMs;
+            if (video.hasIndex()) {
+                target = seekTrack(video, mStartMs);
+                DlnaDebug.log("DLNA TS: video jumps to the fragment at " + target + " ms (asked for " + mStartMs + ")");
+            }
+            if (audio.hasIndex()) {
+                long audioStart = seekTrack(audio, target);
+                DlnaDebug.log("DLNA TS: audio jumps to the fragment at " + audioStart + " ms");
+            }
+        }
 
         boolean started = false;
         long samples = 0;
         while (true) {
+            if (mCallbacks != null && mCallbacks.isCancelled()) {
+                throw new IOException("superseded by a newer stream");
+            }
             fill(video);
             fill(audio);
             Sample v = video.queue.peek();
@@ -107,6 +151,12 @@ final class DlnaTsMuxer {
                         continue; // a TV can only start decoding on a keyframe
                     }
                     started = true;
+                    mBase = next.dts;
+                    long startMs = Math.max((mBase - TS_OFFSET) / 90, 0);
+                    DlnaDebug.log("DLNA TS: stream begins at " + startMs + " ms (asked for " + mStartMs + ")");
+                    if (mCallbacks != null) {
+                        mCallbacks.onStreamStart(startMs);
+                    }
                 }
                 if (next.key) {
                     writePsi(out, 0, patSection());
@@ -154,6 +204,11 @@ final class DlnaTsMuxer {
         int trexSize;
         int trexFlags;
         long nextDts;
+        // index (sidx): where every fragment sits and when it starts
+        @Nullable long[] refOffsets;
+        @Nullable long[] refStartMs;
+        /** The stream was moved to an indexed fragment: earlier ones were never read. */
+        boolean seeked;
         // video
         int nalLengthSize = 4;
         byte[] annexBParams = new byte[0];
@@ -166,6 +221,10 @@ final class DlnaTsMuxer {
             this.video = video;
             this.stream = stream;
         }
+
+        boolean hasIndex() {
+            return refOffsets != null && refStartMs != null && refOffsets.length > 0;
+        }
     }
 
     private void readInit(Track t) throws IOException {
@@ -176,9 +235,106 @@ final class DlnaTsMuxer {
             }
             if (box.type == MOOV) {
                 parseMoov(t, box.data);
+                readIndex(t);
                 return;
             }
         }
+    }
+
+    /**
+     * Looks for the {@code sidx} right after {@code moov}. Leaves the stream at the first fragment
+     * either way; a file without an index just cannot be jumped into.
+     */
+    private static void readIndex(Track t) {
+        long resume = t.stream.logicalPosition();
+        try {
+            for (int i = 0; i < 4; i++) {
+                long boxStart = t.stream.logicalPosition();
+                Box box = readBox(t.stream);
+                if (box == null || box.type == MOOF || box.type == MDAT) {
+                    break; // the fragments begin: no index in front of them
+                }
+                resume = t.stream.logicalPosition();
+                if (box.type == SIDX) {
+                    parseSidx(t, box.data, boxStart + box.data.length);
+                    break;
+                }
+            }
+        } catch (IOException e) {
+            DlnaDebug.trace("DLNA TS: no usable index (" + e.getMessage() + "), will read from the start");
+        }
+        if (t.stream.logicalPosition() != resume) {
+            t.stream.seek(resume);
+        }
+    }
+
+    /** {@code anchor} is the byte right after the sidx box: the first subsegment starts first_offset past it. */
+    private static void parseSidx(Track t, byte[] d, long anchor) {
+        int p = contentStart(d);
+        if (p + 24 > d.length) {
+            return;
+        }
+        int version = d[p] & 0xFF;
+        p += 4; // version + flags
+        p += 4; // reference_ID
+        long timescale = u32(d, p);
+        p += 4;
+        long earliest;
+        long firstOffset;
+        if (version == 0) {
+            earliest = u32(d, p);
+            firstOffset = u32(d, p + 4);
+            p += 8;
+        } else {
+            if (p + 16 + 4 > d.length) {
+                return;
+            }
+            earliest = u64(d, p);
+            firstOffset = u64(d, p + 8);
+            p += 16;
+        }
+        p += 2; // reserved
+        int count = u16(d, p);
+        p += 2;
+        if (timescale <= 0 || count <= 0 || p + (long) count * 12 > d.length) {
+            return;
+        }
+        long[] offsets = new long[count];
+        long[] starts = new long[count];
+        long offset = anchor + firstOffset;
+        long time = earliest;
+        for (int i = 0; i < count; i++) {
+            long word = u32(d, p);
+            long duration = u32(d, p + 4);
+            p += 12;
+            if (((word >>> 31) & 1) != 0) {
+                return; // a sidx that points at other sidx boxes: not handled, read from the start
+            }
+            offsets[i] = offset;
+            starts[i] = time * 1000L / timescale;
+            offset += word & 0x7FFFFFFFL;
+            time += duration;
+        }
+        t.refOffsets = offsets;
+        t.refStartMs = starts;
+        DlnaDebug.trace("DLNA TS: " + (t.video ? "video" : "audio") + " index has " + count + " fragments");
+    }
+
+    /** Moves {@code t} to the indexed fragment that starts at or before {@code ms}; returns that start (ms). */
+    private static long seekTrack(Track t, long ms) {
+        long[] starts = t.refStartMs;
+        long[] offsets = t.refOffsets;
+        int index = 0;
+        for (int i = 0; i < starts.length; i++) {
+            if (starts[i] <= ms) {
+                index = i;
+            } else {
+                break;
+            }
+        }
+        t.stream.seek(offsets[index]);
+        t.seeked = true;
+        return starts[index];
     }
 
     private static void parseMoov(Track t, byte[] moov) throws IOException {
@@ -398,9 +554,10 @@ final class DlnaTsMuxer {
         if (built.isEmpty()) {
             return;
         }
-        // Resume: drop whole fragments that end before the requested start (they start on a keyframe).
+        // Without an index to jump with: drop whole fragments that end before the requested start
+        // (they start on a keyframe). A track that jumped through its index never read them.
         long endMs = (built.get(built.size() - 1).dts - TS_OFFSET) / 90;
-        if (mStartMs > 0 && endMs < mStartMs) {
+        if (mStartMs > 0 && !t.seeked && endMs < mStartMs) {
             return;
         }
         t.queue.addAll(built);
@@ -434,11 +591,16 @@ final class DlnaTsMuxer {
             es.write(s.data, p, len);
             p += len;
         }
-        byte[] pes = pes(0xE0, es.toByteArray(), s.pts, s.dts, true);
-        packetize(out, PID_VIDEO, pes, Math.max(s.dts - PCR_LEAD, 0));
+        long pts = s.pts - mBase + TS_OFFSET;
+        long dts = s.dts - mBase + TS_OFFSET;
+        byte[] pes = pes(0xE0, es.toByteArray(), pts, dts, true);
+        packetize(out, PID_VIDEO, pes, Math.max(dts - PCR_LEAD, 0));
     }
 
     private void writeAudio(OutputStream out, Track t, Sample s) throws IOException {
+        if (s.pts < mBase) {
+            return; // before the first video frame: the TV has nothing to pair it with
+        }
         int frameLength = s.data.length + 7;
         byte[] adts = new byte[frameLength];
         adts[0] = (byte) 0xFF;
@@ -449,7 +611,7 @@ final class DlnaTsMuxer {
         adts[5] = (byte) (((frameLength & 7) << 5) | 0x1F);
         adts[6] = (byte) 0xFC;
         System.arraycopy(s.data, 0, adts, 7, s.data.length);
-        byte[] pes = pes(0xC0, adts, s.pts, -1, false);
+        byte[] pes = pes(0xC0, adts, s.pts - mBase + TS_OFFSET, -1, false);
         packetize(out, PID_AUDIO, pes, -1);
     }
 
@@ -736,6 +898,25 @@ final class DlnaTsMuxer {
             mUrl = url;
             mClient = client;
             mUserAgent = userAgent;
+        }
+
+        /** Byte offset of the next byte {@link #read} would return. */
+        long logicalPosition() {
+            return mPosition - (mBuffer.length - mBufferPosition);
+        }
+
+        /** Continue reading from {@code position}: inside the current buffer it is free, otherwise a new Range. */
+        void seek(long position) {
+            long bufferStart = mPosition - mBuffer.length;
+            if (position >= bufferStart && position <= mPosition) {
+                mBufferPosition = (int) (position - bufferStart);
+                mEnd = false;
+                return;
+            }
+            mPosition = Math.max(position, 0);
+            mBuffer = new byte[0];
+            mBufferPosition = 0;
+            mEnd = false;
         }
 
         @Override
