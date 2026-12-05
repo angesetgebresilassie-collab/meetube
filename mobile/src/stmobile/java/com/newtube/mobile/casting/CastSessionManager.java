@@ -45,8 +45,10 @@ import io.reactivex.rxjava3.schedulers.Schedulers;
  * {@link CastSessionService} talk only to this class. Internally a session is exactly one
  * {@link Connection} - {@link LoungeConnection} (Route B: Lounge sender in the MediaServiceCore
  * fork), {@link CastV2Connection} (Route A: Cast v2 Default Media Receiver fed by the on-phone
- * {@link CastProxyServer}) or {@link DlnaConnection} (Route C: a DLNA / UPnP renderer fed a
- * progressive MP4 by the on-phone {@link DlnaMediaServer}). The manager tracks shared session
+ * {@link CastProxyServer}) or {@link DlnaConnection} (Route C: a DLNA / UPnP renderer fed one stream
+ * by the on-phone {@link DlnaMediaServer}: a muxed MP4 when YouTube offers one, otherwise the
+ * separate H.264 + AAC tracks remuxed into an MPEG transport stream by {@link DlnaTsMuxer}). The
+ * manager tracks shared session
  * state (target, videoId, position/duration/play-state), fans it out to {@link Listener}s on the
  * main thread and routes transport commands to the connection. It also starts/stops
  * {@link CastSessionService}, the foreground service that keeps the session alive (wifi lock +
@@ -1343,22 +1345,32 @@ public class CastSessionManager {
     }
 
     // ---------------------------------------------------------------------------------
-    // Route C: DLNA / UPnP renderer (progressive MP4 relayed by the phone)
+    // Route C: DLNA / UPnP renderer (one stream relayed or remuxed by the phone)
     // ---------------------------------------------------------------------------------
 
-    /** What the io-thread prepare step hands the main thread: the upstream stream and its metadata. */
+    /**
+     * What the io-thread prepare step hands the main thread. With {@link #mAudioUrl} null this is one
+     * muxed MP4 ({@link #mUrl}); otherwise {@link #mUrl} is the video track and {@link #mAudioUrl} the
+     * audio track, to be remuxed into an MPEG transport stream.
+     */
     private static final class PreparedDlnaLoad {
         final String mUrl;
         final String mMimeType;
         @Nullable
         final String mTitle;
+        @Nullable
+        final String mAudioUrl;
 
-        PreparedDlnaLoad(String url, String mimeType, @Nullable String title) {
+        PreparedDlnaLoad(String url, String mimeType, @Nullable String title, @Nullable String audioUrl) {
             mUrl = url;
             mMimeType = mimeType;
             mTitle = title;
+            mAudioUrl = audioUrl;
         }
     }
+
+    /** Tallest adaptive video the TS remux picks: what a satellite receiver decodes comfortably. */
+    private static final int REMUX_MAX_VIDEO_HEIGHT = 720;
 
     /** Height of a progressive format, falling back to the classic itag table when the answer omits it. */
     static int progressiveHeight(int reportedHeight, @Nullable String itag) {
@@ -1407,6 +1419,57 @@ public class CastSessionManager {
             }
         }
         return best;
+    }
+
+    /**
+     * The adaptive H.264 video track for the TS remux: the tallest {@code video/mp4} avc1 format with a
+     * URL at or below {@link #REMUX_MAX_VIDEO_HEIGHT}. Null when there is none.
+     */
+    @Nullable
+    static MediaFormat pickAdaptiveVideo(@Nullable List<MediaFormat> formats) {
+        if (formats == null) {
+            return null;
+        }
+        MediaFormat best = null;
+        int bestHeight = -1;
+        for (MediaFormat format : formats) {
+            String mime = format.getMimeType();
+            if (TextUtils.isEmpty(format.getUrl()) || mime == null || !mime.startsWith("video/mp4")
+                    || !mime.contains("avc1")) {
+                continue;
+            }
+            int height = format.getHeight();
+            if (height <= 0 || height > REMUX_MAX_VIDEO_HEIGHT) {
+                continue;
+            }
+            if (height > bestHeight) {
+                best = format;
+                bestHeight = height;
+            }
+        }
+        return best;
+    }
+
+    /** The adaptive AAC audio track for the TS remux: itag 140 when offered, else the first {@code audio/mp4}. */
+    @Nullable
+    static MediaFormat pickAdaptiveAudio(@Nullable List<MediaFormat> formats) {
+        if (formats == null) {
+            return null;
+        }
+        MediaFormat first = null;
+        for (MediaFormat format : formats) {
+            String mime = format.getMimeType();
+            if (TextUtils.isEmpty(format.getUrl()) || mime == null || !mime.startsWith("audio/mp4")) {
+                continue;
+            }
+            if ("140".equals(format.getITag())) {
+                return format;
+            }
+            if (first == null) {
+                first = format;
+            }
+        }
+        return first;
     }
 
     /** One line per offered URL format (itag, mime, height, has url) for the on-screen debug log. */
@@ -1618,7 +1681,11 @@ public class CastSessionManager {
                             session = mSession;
                         }
                         // Swap the relay's source on MAIN after the staleness check (single-slot rule).
-                        mServer.setSource(prepared.mUrl, prepared.mMimeType);
+                        if (prepared.mAudioUrl != null) {
+                            mServer.setMuxSource(prepared.mUrl, prepared.mAudioUrl, Math.max(positionMs, 0));
+                        } else {
+                            mServer.setSource(prepared.mUrl, prepared.mMimeType);
+                        }
                         String mediaUrl = mServer.getMediaUrl();
                         if (session == null || mediaUrl == null) {
                             DlnaDebug.log("DLNA: cannot hand the TV a URL (session="
@@ -1626,7 +1693,9 @@ public class CastSessionManager {
                             failLoad(mContext.getString(R.string.mobile_cast_direct_no_wifi));
                             return;
                         }
-                        session.load(mediaUrl, prepared.mMimeType, prepared.mTitle, Math.max(positionMs, 0));
+                        // A remuxed stream starts at the resume point itself: the TV is told position 0.
+                        long tvPosition = prepared.mAudioUrl != null ? 0 : Math.max(positionMs, 0);
+                        session.load(mediaUrl, prepared.mMimeType, prepared.mTitle, tvPosition);
                     }, error -> {
                         if (!isCurrent(this) || !videoId.equals(mLoadVideoId)) {
                             return;
@@ -1639,7 +1708,7 @@ public class CastSessionManager {
                     });
         }
 
-        /** io thread: policy checks + pick the progressive stream. Throws to refuse. */
+        /** io thread: policy checks + pick the stream (muxed MP4, else video + audio to remux). Throws to refuse. */
         private PreparedDlnaLoad prepareLoad(MediaItemFormatInfo formatInfo) {
             List<MediaFormat> formats = formatInfo.getUrlFormats();
             DlnaDebug.log("DLNA: YouTube answered, live=" + formatInfo.isLive() + " " + describeFormats(formats));
@@ -1648,16 +1717,27 @@ public class CastSessionManager {
                         mContext.getString(R.string.mobile_cast_direct_live_unsupported));
             }
             MediaFormat format = pickProgressiveFormat(formats);
-            if (format == null) {
-                DlnaDebug.log("DLNA: no muxed H.264 MP4 among the offered formats");
+            if (format != null) {
+                DlnaDebug.log("DLNA: picked muxed itag " + format.getITag() + " " + format.getMimeType()
+                        + " " + format.getHeight() + "p");
+                String mime = format.getMimeType();
+                int semicolon = mime.indexOf(';');
+                String mimeType = (semicolon > 0 ? mime.substring(0, semicolon) : mime).trim();
+                return new PreparedDlnaLoad(format.getUrl(), mimeType, formatInfo.getTitle(), null);
+            }
+            // YouTube offers no single muxed MP4: remux the separate H.264 and AAC tracks into one TS.
+            List<MediaFormat> adaptive = formatInfo.getAdaptiveFormats();
+            DlnaDebug.log("DLNA: no muxed MP4, trying to remux. Adaptive " + describeFormats(adaptive));
+            MediaFormat video = pickAdaptiveVideo(adaptive);
+            MediaFormat audio = pickAdaptiveAudio(adaptive);
+            if (video == null || audio == null) {
+                DlnaDebug.log("DLNA: no usable H.264 video + AAC audio pair (video=" + (video != null)
+                        + ", audio=" + (audio != null) + ")");
                 throw new DirectCastRefusedException(mContext.getString(R.string.mobile_cast_dlna_no_stream));
             }
-            DlnaDebug.log("DLNA: picked itag " + format.getITag() + " " + format.getMimeType()
-                    + " " + format.getHeight() + "p");
-            String mime = format.getMimeType();
-            int semicolon = mime.indexOf(';');
-            String mimeType = (semicolon > 0 ? mime.substring(0, semicolon) : mime).trim();
-            return new PreparedDlnaLoad(format.getUrl(), mimeType, formatInfo.getTitle());
+            DlnaDebug.log("DLNA: remuxing video itag " + video.getITag() + " " + video.getHeight()
+                    + "p + audio itag " + audio.getITag() + " into MPEG-TS");
+            return new PreparedDlnaLoad(video.getUrl(), "video/mpeg", formatInfo.getTitle(), audio.getUrl());
         }
 
         /** Same contract as the Cast v2 route: idle state first, then fallback or toast. */
