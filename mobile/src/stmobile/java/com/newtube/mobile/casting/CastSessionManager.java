@@ -30,6 +30,7 @@ import java.io.InputStream;
 import java.util.List;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.Locale;
 import java.util.TreeSet;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.TimeUnit;
@@ -1565,26 +1566,53 @@ public class CastSessionManager {
         return new ArrayList<>(heights);
     }
 
-    /** The adaptive AAC audio track for the TS remux: itag 140 when offered, else the first {@code audio/mp4}. */
+    /**
+     * The adaptive AAC audio track for the TS remux: always the video's ORIGINAL track, never a dub.
+     * YouTube lists one {@code audio/mp4} format per language (auto-dubbed translations) and per
+     * loudness variant (DRC, "stable volume"), all with similar itags, so "the first audio/mp4" could
+     * be a translation. Each candidate is scored: tagged {@code acont=original} 3, untagged (a video
+     * with a single track) 2, anything else (dubbed, unknown) 0, plus 1 for the plain itag 140; DRC
+     * variants only count when nothing else exists. Ties keep the first one offered. Null when there
+     * is no AAC track.
+     */
     @Nullable
     static MediaFormat pickAdaptiveAudio(@Nullable List<MediaFormat> formats) {
         if (formats == null) {
             return null;
         }
-        MediaFormat first = null;
+        MediaFormat best = null;
+        int bestScore = -1;
+        MediaFormat drcFallback = null;
         for (MediaFormat format : formats) {
             String mime = format.getMimeType();
             if (TextUtils.isEmpty(format.getUrl()) || mime == null || !mime.startsWith("audio/mp4")) {
                 continue;
             }
-            if ("140".equals(format.getITag())) {
-                return format;
+            if (format.isDrc()) {
+                if (drcFallback == null) {
+                    drcFallback = format;
+                }
+                continue;
             }
-            if (first == null) {
-                first = format;
+            String xtags = format.getXtags();
+            String tags = xtags == null ? "" : xtags.toLowerCase(Locale.US);
+            int score;
+            if (tags.contains("acont=original")) {
+                score = 3;
+            } else if (tags.isEmpty()) {
+                score = 2;
+            } else {
+                score = 0; // dubbed-auto, descriptive, or a tag we do not know: last resort
+            }
+            if ("140".equals(format.getITag())) {
+                score += 1;
+            }
+            if (score > bestScore) {
+                best = format;
+                bestScore = score;
             }
         }
-        return first;
+        return best != null ? best : drcFallback;
     }
 
     /** The answer's length in ms from its seconds string; -1 when missing or malformed. */
@@ -1619,11 +1647,35 @@ public class CastSessionManager {
         return sb.toString();
     }
 
+    /** The audio candidates, with the tags the pick goes by, for the debug log. */
+    private static String describeAudio(@Nullable List<MediaFormat> formats) {
+        if (formats == null) {
+            return "audio=null";
+        }
+        StringBuilder sb = new StringBuilder("audio");
+        int shown = 0;
+        for (MediaFormat format : formats) {
+            String mime = format.getMimeType();
+            if (mime == null || !mime.startsWith("audio/")) {
+                continue;
+            }
+            if (shown++ >= 8) {
+                sb.append(" ...");
+                break;
+            }
+            sb.append(" [").append(format.getITag()).append(' ').append(mime)
+                    .append(" track=").append(format.getAudioTrackId())
+                    .append(" xtags=").append(format.getXtags())
+                    .append(format.isDrc() ? " drc" : "").append(']');
+        }
+        return sb.toString();
+    }
+
     private class DlnaConnection implements Connection, DlnaSession.Listener {
         /** Playback state reported before this long after a load is the renderer still starting up. */
         private static final long LOAD_SETTLE_MS = 10_000;
         /** A burst of seek-bar releases becomes one restart of the stream. */
-        private static final long SEEK_DEBOUNCE_MS = 400;
+        private static final long SEEK_DEBOUNCE_MS = 200;
         /** After a restart the TV still reports the old clock for a moment: keep our own position. */
         private static final long POSITION_SETTLE_MS = 2_500;
         /** googlevideo URLs last about six hours; re-ask YouTube well before that. */
@@ -1948,13 +2000,15 @@ public class CastSessionManager {
             }
             // YouTube offers no single muxed MP4 (or not at this quality): remux the separate H.264 and AAC tracks into one TS.
             DlnaDebug.log("DLNA: no usable muxed MP4, trying to remux. Adaptive " + describeFormats(adaptive));
+            DlnaDebug.log("DLNA: " + describeAudio(adaptive));
             if (!remuxPossible) {
                 DlnaDebug.log("DLNA: no usable H.264 video + AAC audio pair (video=" + (video != null)
                         + ", audio=" + (audio != null) + ")");
                 throw new DirectCastRefusedException(mContext.getString(R.string.mobile_cast_dlna_no_stream));
             }
             DlnaDebug.log("DLNA: remuxing video itag " + video.getITag() + " " + video.getHeight()
-                    + "p + audio itag " + audio.getITag() + " into MPEG-TS");
+                    + "p + audio itag " + audio.getITag() + " (track " + audio.getAudioTrackId()
+                    + ", xtags " + audio.getXtags() + ") into MPEG-TS");
             return new PreparedDlnaLoad(video.getUrl(), "video/mpeg", formatInfo.getTitle(), audio.getUrl(),
                     video.getHeight(), durationMs, formatInfo);
         }
