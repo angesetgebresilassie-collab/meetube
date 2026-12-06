@@ -88,6 +88,8 @@ final class DlnaSession {
     private int mPollFailures;
     /** Last transport state logged by the poll, so only changes are reported. */
     @Nullable private String mLastLoggedState;
+    /** A media URI was accepted before: later loads (seek, quality change) can skip the slow Stop. */
+    private boolean mHasLoaded;
 
     DlnaSession(String avTransportUrl, @Nullable String renderingControlUrl, Listener listener) {
         mAvUrl = avTransportUrl;
@@ -146,21 +148,32 @@ final class DlnaSession {
     // Commands
     // ---------------------------------------------------------------------------------
 
-    /** Stop, set the media, play (retrying while the renderer settles), and seek for a resume. */
+    /**
+     * Set the media, play (retrying while the renderer settles), and seek for a resume. The first load
+     * stops the renderer first; after that a new URI is sent straight away (a seek or quality change
+     * then costs no Stop and no pause) and only falls back to Stop + retry if the renderer refuses it.
+     */
     void load(String url, String mimeType, @Nullable String title, long positionMs) {
         DlnaDebug.log("DLNA: load requested " + mimeType + " @" + positionMs + "ms");
         DlnaDebug.trace("DLNA media url: " + url);
         submit(() -> {
             try {
-                try {
-                    soapAv("Stop", "");
-                    DlnaDebug.trace("DLNA: Stop ok");
-                    pauseFor(AFTER_STOP_DELAY_MS);
-                } catch (IOException e) {
-                    DlnaDebug.trace("DLNA: Stop before load failed (normal when idle): " + e.getMessage());
+                String metadata = didl(url, mimeType, title);
+                if (!mHasLoaded) {
+                    stopBeforeLoad();
+                    setUri(url, metadata);
+                } else {
+                    try {
+                        setUri(url, metadata);
+                        DlnaDebug.log("DLNA: new URI accepted without a Stop");
+                    } catch (SoapFaultException e) {
+                        DlnaDebug.log("DLNA: renderer refused a direct URI change (" + e.getMessage()
+                                + "), stopping first");
+                        stopBeforeLoad();
+                        setUri(url, metadata);
+                    }
                 }
-                soapAv("SetAVTransportURI", "<CurrentURI>" + esc(url) + "</CurrentURI>"
-                        + "<CurrentURIMetaData>" + esc(didl(url, mimeType, title)) + "</CurrentURIMetaData>");
+                mHasLoaded = true;
                 DlnaDebug.log("DLNA: SetAVTransportURI accepted");
                 playWithRetry();
                 if (positionMs > 3_000) {
@@ -174,6 +187,21 @@ final class DlnaSession {
                 if (!mClosed) mListener.onLoadFailed(String.valueOf(e.getMessage()));
             }
         });
+    }
+
+    private void stopBeforeLoad() {
+        try {
+            soapAv("Stop", "");
+            DlnaDebug.trace("DLNA: Stop ok");
+            pauseFor(AFTER_STOP_DELAY_MS);
+        } catch (IOException e) {
+            DlnaDebug.trace("DLNA: Stop before load failed (normal when idle): " + e.getMessage());
+        }
+    }
+
+    private void setUri(String url, String metadata) throws IOException {
+        soapAv("SetAVTransportURI", "<CurrentURI>" + esc(url) + "</CurrentURI>"
+                + "<CurrentURIMetaData>" + esc(metadata) + "</CurrentURIMetaData>");
     }
 
     /** Play right after SetAVTransportURI is refused by many renderers until they settle. */
